@@ -1,0 +1,20 @@
+[workspace]
+resolver = "2"
+members = ["addons/*"]
+
+[workspace.package]
+license = "GPL-3.0-only"
+repository = "https://github.com/SU2H1/Universal-Music-Player-Addons"
+edition = "2021"
+rust-version = "1.95"
+
+[workspace.dependencies]
+# the player's add-on interface and its Rust kit; Cargo.lock holds the exact commit
+# (`cargo update -p ump-addon` moves it to the newest)
+ump-addon = { git = "https://github.com/SU2H1/Universal-Music-Player", branch = "main" }
+
+[profile.release]
+opt-level = 3
+lto = "thin"
+codegen-units = 1
+strip = true
