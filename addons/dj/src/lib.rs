@@ -1,4 +1,4 @@
-//! **DJ transition**, an add-on for Universal Music Player (2.41): choose the song to go over to,
+//! **DJ transition**, an add-on for Universal Music Player (2.42): choose the song to go over to,
 //! the second at which the song playing is left and the second at which the other one comes in,
 //! as on a DJ's two decks.  Both songs are heard while they blend.
 //!
@@ -10,7 +10,7 @@ use ump_addon::json::{self, obj, Value};
 use ump_addon::{export_addon, Addon, Host};
 
 /// The first player with windows and transitions for add-ons.
-const NEEDS: (u32, u32) = (2, 41);
+const NEEDS: (u32, u32) = (2, 42);
 /// How long the songs blend unless the user says otherwise, and at most (seconds).
 const FADE: f64 = 8.0;
 const LONGEST: f64 = 30.0;
@@ -318,9 +318,9 @@ impl Addon for Dj {
             "command" if self.too_old.is_some() => {
                 let v = self.too_old.as_deref().unwrap_or("");
                 let text = if self.ja {
-                    format!("DJトランジションにはバージョン2.41以降のプレーヤーが必要です（現在は{v}）。")
+                    format!("DJトランジションにはバージョン2.42以降のプレーヤーが必要です（現在は{v}）。")
                 } else {
-                    format!("DJ transition needs version 2.41 of the player or a newer one (this is {v}).")
+                    format!("DJ transition needs version 2.42 of the player or a newer one (this is {v}).")
                 };
                 obj(vec![("error", text.into())])
             }
@@ -354,7 +354,7 @@ mod tests {
 
     fn dj() -> Dj {
         let mut dj = Dj::new(unsafe { Host::from_raw(std::ptr::null()) });
-        assert_eq!(dj.handle(r#"{"type": "start", "player": "2.41.0", "language": "en"}"#), None);
+        assert_eq!(dj.handle(r#"{"type": "start", "player": "2.42.0", "language": "en"}"#), None);
         dj
     }
 
@@ -413,9 +413,9 @@ mod tests {
         let w = say(&mut dj, r#"{"type": "input", "key": "leave", "value": 100}"#);
         assert!(line(&w).starts_with("Move the markers"));
         // an older player has neither windows nor transitions
-        dj.handle(r#"{"type": "start", "player": "2.40.0", "language": "en"}"#);
+        dj.handle(r#"{"type": "start", "player": "2.41.0", "language": "en"}"#);
         let a = say(&mut dj, r#"{"type": "command", "id": "transition", "songs": [{"path": "/b.flac", "title": "B"}]}"#);
-        assert!(a.str_of("error").contains("2.41") && a.get("window").is_none());
+        assert!(a.str_of("error").contains("2.42") && a.get("window").is_none());
     }
 
     #[test]
@@ -428,7 +428,7 @@ mod tests {
 
     #[test]
     fn versions_and_seconds() {
-        assert!(new_enough("2.41.0") && new_enough("3.0.1") && !new_enough("2.40.9") && !new_enough(""));
+        assert!(new_enough("2.42.0") && new_enough("3.0.1") && !new_enough("2.41.9") && !new_enough(""));
         assert_eq!((clock(83.4), clock(0.0), clock(599.96)), ("1:23.4".into(), "0:00.0".into(), "10:00.0".into()));
     }
 }

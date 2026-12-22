@@ -10,7 +10,7 @@ rust-version.workspace = true
 publish = false
 
 [package.metadata.addon]
-player = "2.41.0"   # the first version with windows and transitions for add-ons
+player = "2.42.0"   # the first version with windows and transitions for add-ons
 
 [lib]
 name = "ump_dj_transition"
