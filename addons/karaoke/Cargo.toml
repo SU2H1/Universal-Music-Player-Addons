@@ -1,0 +1,27 @@
+[package]
+name = "ump-addon-karaoke"
+description = "Karaoke, an add-on for Universal Music Player: takes the singer out of a song, shows its lyrics and notes, and scores your singing."
+version = "1.0.0"
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+rust-version.workspace = true
+publish = false
+
+[package.metadata.addon]
+player = "2.44.0"   # the first version with a stage
+
+[lib]
+name = "ump_karaoke"
+crate-type = ["cdylib"]
+
+[dependencies]
+ump-addon.workspace = true
+# the Fourier transforms (MIT/Apache)
+realfft = "3"
+# the matrix products of the separation network (MIT/Apache)
+matrixmultiply = "0.3"
+# the packed dictionary (MIT/Apache)
+flate2 = "1"
+# the microphone, and hearing yourself (Apache-2.0)
+cpal = "0.18.2"

@@ -12,6 +12,10 @@ on:
 permissions:
   contents: read
 
+env:
+  # the karaoke add-on is never built without the files its prepare.py fetches
+  UMP_KARAOKE_DATA: required
+
 jobs:
   plan:
     name: Tools and plan
@@ -52,6 +56,7 @@ jobs:
         with:
           python-version: "3.12"
       - run: rustup toolchain install stable --profile minimal && rustup default stable
+      - run: python tools/addon.py prepare
       - run: cargo test --release --locked
       - run: cargo build --release --locked
       - run: python tools/addon.py collect --platform ${{ matrix.platform }}
@@ -83,6 +88,7 @@ jobs:
           curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y --profile minimal
           echo "$HOME/.cargo/bin" >> "$GITHUB_PATH"
       - uses: actions/checkout@v5
+      - run: python3.12 tools/addon.py prepare
       - run: cargo test --release --locked
       - run: cargo build --release --locked
       - run: python3.12 tools/addon.py collect --platform linux-${{ matrix.arch }}

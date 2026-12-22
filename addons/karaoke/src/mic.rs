@@ -1,0 +1,335 @@
+//! The microphone: its sound goes through `pitch::Live` into the line that is judged, and to
+//! the speakers with a little echo when the singer wants to hear themselves.  Nothing is
+//! recorded, saved or sent anywhere.
+
+use std::collections::VecDeque;
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+use std::sync::mpsc::{Receiver, RecvTimeoutError, Sender};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+
+use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
+use cpal::{ErrorKind, FromSample, SampleFormat, SizedSample};
+
+use crate::pitch::{Heard, Live};
+
+/// The rate the microphone's pitch is looked for at.
+pub const RATE: u32 = 22_050;
+
+/// Where the song is: told by the player, going on by itself in between.
+#[derive(Clone, Copy, Debug)]
+pub struct Clock {
+    pub at: f64,
+    pub when: Instant,
+    pub runs: bool,
+}
+
+impl Clock {
+    pub fn new() -> Clock {
+        Clock { at: 0.0, when: Instant::now(), runs: false }
+    }
+
+    /// The song's second at an instant (None while it stands still).
+    pub fn song(&self, when: Instant) -> Option<f64> {
+        // (the player tells about 30 times a second: a clock not told for a second has stopped)
+        let since = if when >= self.when { (when - self.when).as_secs_f64() } else { -(self.when - when).as_secs_f64() };
+        (self.runs && since.abs() < 1.0).then_some(self.at + since)
+    }
+}
+
+impl Default for Clock {
+    fn default() -> Clock {
+        Clock::new()
+    }
+}
+
+/// Why there is no microphone.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Trouble {
+    None,
+    /// no microphone is connected
+    Missing,
+    /// the system does not let the player use it
+    Refused,
+    Failed,
+}
+
+/// Brings any rate down (or up) to `RATE`, in one channel.
+struct Resampler {
+    step: f64,
+    /// the next sample's position in the input, and the input's average so far
+    at: f64,
+    sum: f32,
+    n: f32,
+    last: f32,
+}
+
+impl Resampler {
+    fn new(rate: u32) -> Resampler {
+        Resampler { step: rate as f64 / RATE as f64, at: 0.0, sum: 0.0, n: 0.0, last: 0.0 }
+    }
+
+    fn put(&mut self, x: f32, out: &mut Vec<f32>) {
+        self.sum += x;
+        self.n += 1.0;
+        self.at += 1.0;
+        while self.at >= self.step {
+            self.at -= self.step;
+            if self.n > 0.0 {
+                self.last = self.sum / self.n;
+            }
+            (self.sum, self.n) = (0.0, 0.0);
+            out.push(self.last);
+        }
+    }
+}
+
+/// What a microphone gives: the time each piece arrived, and its samples.
+type Pieces = Sender<(Instant, Vec<f32>)>;
+
+/// The names of the computer's microphones.
+pub fn names() -> Vec<String> {
+    let Ok(devices) = cpal::default_host().input_devices() else { return vec![] };
+    let mut out: Vec<String> = vec![];
+    for d in devices {
+        if let Ok(n) = d.description() {
+            let n = n.name().to_string();
+            if !out.contains(&n) {
+                out.push(n);
+            }
+        }
+    }
+    out
+}
+
+fn trouble(e: &cpal::Error) -> Trouble {
+    match e.kind() {
+        ErrorKind::PermissionDenied => Trouble::Refused,
+        ErrorKind::DeviceNotAvailable | ErrorKind::HostUnavailable => Trouble::Missing,
+        _ => Trouble::Failed,
+    }
+}
+
+fn listen<T: SizedSample>(device: &cpal::Device, config: cpal::SupportedStreamConfig, to: Pieces, broke: Arc<AtomicBool>) -> Result<cpal::Stream, cpal::Error>
+where
+    f32: FromSample<T>,
+{
+    let channels = config.channels().max(1) as usize;
+    let mut rate = Resampler::new(config.sample_rate());
+    device.build_input_stream(
+        config.into(),
+        move |data: &[T], _: &cpal::InputCallbackInfo| {
+            let now = Instant::now();
+            let mut out = Vec::with_capacity(data.len() / channels + 1);
+            for f in data.chunks_exact(channels) {
+                // (a microphone on one channel of two is as loud as on both)
+                let v = f.iter().map(|s| <f32 as FromSample<T>>::from_sample_(*s)).sum::<f32>();
+                rate.put(v.clamp(-2.0, 2.0), &mut out);
+            }
+            let _ = to.send((now, out));
+        },
+        move |e| {
+            if !matches!(e.kind(), ErrorKind::DeviceChanged | ErrorKind::Xrun | ErrorKind::RealtimeDenied) {
+                broke.store(true, Ordering::Relaxed);
+            }
+        },
+        Some(Duration::from_secs(5)),
+    )
+}
+
+/// The voice on its way to the speakers.
+struct Echo {
+    waiting: Mutex<VecDeque<f32>>,
+    volume: Arc<AtomicU32>,
+}
+
+/// Opens the speakers for the singer's own voice (None: not possible, singing goes on without).
+fn speak(echo: Arc<Echo>) -> Option<cpal::Stream> {
+    let device = cpal::default_host().default_output_device()?;
+    let config = device.default_output_config().ok()?;
+    fn build<T: SizedSample + FromSample<f32>>(device: &cpal::Device, config: cpal::SupportedStreamConfig, echo: Arc<Echo>) -> Option<cpal::Stream> {
+        let channels = config.channels().max(1) as usize;
+        let step = RATE as f64 / config.sample_rate() as f64;
+        let mut line = vec![0.0f32; RATE as usize * 19 / 100];
+        let (mut at, mut part, mut a, mut b) = (0usize, 1.0f64, 0.0f32, 0.0f32);
+        let stream = device.build_output_stream(
+            config.into(),
+            move |data: &mut [T], _: &cpal::OutputCallbackInfo| {
+                let volume = f32::from_bits(echo.volume.load(Ordering::Relaxed));
+                let Ok(mut waiting) = echo.waiting.lock() else { return };
+                // never more than about 60 ms behind
+                while waiting.len() > RATE as usize * 6 / 100 + data.len() {
+                    waiting.pop_front();
+                }
+                for f in data.chunks_mut(channels) {
+                    while part >= 1.0 {
+                        part -= 1.0;
+                        let dry = waiting.pop_front().unwrap_or(0.0);
+                        a = b;
+                        b = dry + line[at] * 0.4;
+                        line[at] = b;
+                        at = (at + 1) % line.len();
+                    }
+                    let v = (a + (b - a) * part as f32) * volume;
+                    part += step;
+                    f.fill(T::from_sample_(v.tanh()));
+                }
+            },
+            |_| {},
+            Some(Duration::from_secs(5)),
+        );
+        let stream = stream.ok()?;
+        stream.play().ok()?;
+        Some(stream)
+    }
+    match config.sample_format() {
+        SampleFormat::F32 => build::<f32>(&device, config, echo),
+        SampleFormat::I16 => build::<i16>(&device, config, echo),
+        SampleFormat::I32 => build::<i32>(&device, config, echo),
+        SampleFormat::U16 => build::<u16>(&device, config, echo),
+        _ => None,
+    }
+}
+
+/// An open microphone; dropping it closes it.
+pub struct Mic {
+    stop: Arc<AtomicBool>,
+    trouble: Arc<Mutex<Trouble>>,
+    /// how loud the singer is in the speakers (f32 bits, 0: not at all)
+    volume: Arc<AtomicU32>,
+}
+
+impl Mic {
+    /// Opens the microphone called `name` ("": the computer's own choice) and gives `heard`
+    /// every frame of its line with the instant it was sung.
+    pub fn open(name: &str, volume: f32, heard: impl FnMut(Instant, Heard) + Send + 'static) -> Mic {
+        let mic = Mic { stop: Arc::default(), trouble: Arc::new(Mutex::new(Trouble::None)), volume: Arc::new(AtomicU32::new(volume.to_bits())) };
+        let (stop, trouble, volume, name) = (mic.stop.clone(), mic.trouble.clone(), mic.volume.clone(), name.to_string());
+        let _ = std::thread::Builder::new().name("karaoke-mic".into()).spawn(move || {
+            let mut heard = heard;
+            while !stop.load(Ordering::Relaxed) {
+                let why = run(&name, &stop, &trouble, &volume, &mut heard);
+                if let Ok(mut t) = trouble.lock() {
+                    *t = why;
+                }
+                // a microphone plugged in later, or allowed later, is taken then
+                for _ in 0..20 {
+                    if stop.load(Ordering::Relaxed) {
+                        return;
+                    }
+                    std::thread::sleep(Duration::from_millis(100));
+                }
+            }
+        });
+        mic
+    }
+
+    pub fn trouble(&self) -> Trouble {
+        self.trouble.lock().map(|t| *t).unwrap_or(Trouble::Failed)
+    }
+
+    pub fn hear_myself(&self, volume: f32) {
+        self.volume.store(volume.to_bits(), Ordering::Relaxed);
+    }
+}
+
+impl Drop for Mic {
+    fn drop(&mut self) {
+        self.stop.store(true, Ordering::Relaxed);
+    }
+}
+
+fn open(name: &str, to: Pieces, broke: &Arc<AtomicBool>) -> Result<cpal::Stream, Trouble> {
+    let host = cpal::default_host();
+    let named = (!name.is_empty())
+        .then(|| host.input_devices().ok()?.find(|d| d.description().is_ok_and(|n| n.name() == name)))
+        .flatten();
+    let device = named.or_else(|| host.default_input_device()).ok_or(Trouble::Missing)?;
+    let config = device.default_input_config().map_err(|e| self::trouble(&e))?;
+    let stream = match config.sample_format() {
+        SampleFormat::F32 => listen::<f32>(&device, config, to, broke.clone()),
+        SampleFormat::I16 => listen::<i16>(&device, config, to, broke.clone()),
+        SampleFormat::I24 => listen::<cpal::I24>(&device, config, to, broke.clone()),
+        SampleFormat::I32 => listen::<i32>(&device, config, to, broke.clone()),
+        SampleFormat::U8 => listen::<u8>(&device, config, to, broke.clone()),
+        SampleFormat::U16 => listen::<u16>(&device, config, to, broke.clone()),
+        _ => return Err(Trouble::Failed),
+    };
+    let stream = stream.map_err(|e| self::trouble(&e))?;
+    stream.play().map_err(|e| self::trouble(&e))?;
+    Ok(stream)
+}
+
+/// Listens until told to stop or the microphone is gone; what went wrong.
+fn run(name: &str, stop: &AtomicBool, trouble: &Mutex<Trouble>, volume: &Arc<AtomicU32>, heard: &mut dyn FnMut(Instant, Heard)) -> Trouble {
+    let (to, from): (Pieces, Receiver<_>) = std::sync::mpsc::channel();
+    let broke = Arc::new(AtomicBool::new(false));
+    let stream = match open(name, to, &broke) {
+        Ok(s) => s,
+        Err(t) => return t,
+    };
+    if let Ok(mut t) = trouble.lock() {
+        *t = Trouble::None;
+    }
+    let echo = Arc::new(Echo { waiting: Mutex::default(), volume: volume.clone() });
+    let mut speakers: Option<cpal::Stream> = None;
+    let mut live = Live::new(RATE);
+    while !stop.load(Ordering::Relaxed) && !broke.load(Ordering::Relaxed) {
+        let loud = f32::from_bits(volume.load(Ordering::Relaxed)) > 0.0;
+        if loud && speakers.is_none() {
+            speakers = speak(echo.clone());
+        } else if !loud && speakers.is_some() {
+            speakers = None;
+        }
+        match from.recv_timeout(Duration::from_millis(100)) {
+            Ok((when, x)) => {
+                if speakers.is_some() {
+                    if let Ok(mut w) = echo.waiting.lock() {
+                        w.extend(&x);
+                    }
+                }
+                for h in live.hear(&x) {
+                    let ago = Duration::from_secs_f64(h.ago as f64 / RATE as f64);
+                    heard(when.checked_sub(ago).unwrap_or(when), h);
+                }
+            }
+            Err(RecvTimeoutError::Timeout) => {}
+            Err(RecvTimeoutError::Disconnected) => break,
+        }
+    }
+    drop(stream);
+    if stop.load(Ordering::Relaxed) {
+        Trouble::None
+    } else {
+        Trouble::Missing
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::pitch::tests::sing;
+
+    #[test]
+    fn any_rate_becomes_the_pitch_finders() {
+        for rate in [16_000, 44_100, 48_000, 96_000] {
+            let x = sing(rate, 1.0, |_| Some(60.0));
+            let mut r = Resampler::new(rate);
+            let mut out = vec![];
+            x.iter().for_each(|v| r.put(*v, &mut out));
+            assert!((out.len() as i64 - RATE as i64).abs() < 3, "{rate}: {}", out.len());
+            let heard = Live::new(RATE).hear(&out);
+            let right = heard.iter().filter(|h| h.pitch.is_some_and(|p| (p - 60.0).abs() < 0.15)).count();
+            assert!(right as f32 > heard.len() as f32 * 0.9, "{rate}: {right} of {}", heard.len());
+        }
+    }
+
+    #[test]
+    fn the_songs_clock_goes_on_between_two_messages() {
+        let now = Instant::now();
+        let c = Clock { at: 10.0, when: now, runs: true };
+        assert!((c.song(now + Duration::from_millis(40)).unwrap() - 10.04).abs() < 1e-6);
+        assert_eq!(c.song(now + Duration::from_secs(3)), None);
+        assert_eq!(Clock { runs: false, ..c }.song(now), None);
+    }
+}

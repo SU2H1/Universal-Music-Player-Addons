@@ -2,6 +2,7 @@
 """Checks the add-ons of this repository, collects their built files and publishes them.
 
   addon.py plan                         which add-ons there are and which have to be published
+  addon.py prepare                      runs every add-on's prepare.py (what it fetches for its build)
   addon.py collect --platform P         the built libraries of target/release, checked, into out/
   addon.py publish --files DIR          a GitHub release per new version, and index.json
 
@@ -92,6 +93,12 @@ def listed(index, addon):
 
 def file_name(addon, platform):
     return f"{addon['name']}-{addon['version']}-{platform}{PLATFORMS[platform][1]}"
+
+
+def prepare():
+    for script in sorted((ROOT / "addons").glob("*/prepare.py")):
+        print(f"addons/{script.parent.name}: prepare.py", flush=True)
+        subprocess.run([sys.executable, str(script)], check=True)
 
 
 # ---- the built library -------------------------------------------------------------------
@@ -253,6 +260,7 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     commands = parser.add_subparsers(dest="command", required=True)
     commands.add_parser("plan")
+    commands.add_parser("prepare")
     c = commands.add_parser("collect")
     c.add_argument("--platform", choices=PLATFORMS, required=True)
     c.add_argument("--out", type=Path, default=ROOT / "out")
@@ -266,6 +274,8 @@ def main():
             every = addons()
             new = [tag_of(a) for a in every if not listed(index, a)]
             print(f"any={str(bool(every)).lower()}\nnew={' '.join(new)}")
+        elif args.command == "prepare":
+            prepare()
         elif args.command == "collect":
             collect(args.platform, args.out, args.target)
         else:
