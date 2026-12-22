@@ -1,0 +1,122 @@
+name: Build and publish add-ons
+
+# Every push and pull request: test and build every add-on for each computer the player is
+# made for.  On main, an add-on whose version is not in index.json yet is published: a GitHub
+# release with its files (tag <folder>-v<version>), then its entry in index.json, which the
+# player's Browse add-ons… window reads.
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  plan:
+    name: Tools and plan
+    runs-on: ubuntu-latest
+    outputs:
+      any: ${{ steps.plan.outputs.any }}
+      new: ${{ steps.plan.outputs.new }}
+    steps:
+      - uses: actions/checkout@v5
+      - uses: actions/setup-python@v6
+        with:
+          python-version: "3.12"
+      - run: python -m unittest discover -s tools -v
+      - id: plan
+        run: |
+          python tools/addon.py plan > plan.txt
+          cat plan.txt
+          cat plan.txt >> "$GITHUB_OUTPUT"
+
+  build:
+    name: Build ${{ matrix.platform }}
+    needs: plan
+    if: needs.plan.outputs.any == 'true'
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - platform: windows-x64
+            runner: windows-latest
+          - platform: macos-arm64
+            runner: macos-latest
+    runs-on: ${{ matrix.runner }}
+    env:
+      MACOSX_DEPLOYMENT_TARGET: "12.0"
+    steps:
+      - uses: actions/checkout@v5
+      - uses: actions/setup-python@v6
+        with:
+          python-version: "3.12"
+      - run: rustup toolchain install stable --profile minimal && rustup default stable
+      - run: cargo test --release --locked
+      - run: cargo build --release --locked
+      - run: python tools/addon.py collect --platform ${{ matrix.platform }}
+      - uses: actions/upload-artifact@v5
+        with:
+          name: addons-${{ matrix.platform }}
+          path: out/*
+          if-no-files-found: ignore
+
+  # On glibc 2.28, as the player's own Linux packages
+  build-linux:
+    name: Build linux-${{ matrix.arch }}
+    needs: plan
+    if: needs.plan.outputs.any == 'true'
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - arch: x64
+            runner: ubuntu-24.04
+          - arch: arm64
+            runner: ubuntu-24.04-arm
+    runs-on: ${{ matrix.runner }}
+    container: quay.io/almalinuxorg/almalinux:8
+    steps:
+      - name: Install build dependencies
+        run: |
+          dnf -y -q install python3.12 binutils git gcc curl alsa-lib-devel pkgconf-pkg-config
+          curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y --profile minimal
+          echo "$HOME/.cargo/bin" >> "$GITHUB_PATH"
+      - uses: actions/checkout@v5
+      - run: cargo test --release --locked
+      - run: cargo build --release --locked
+      - run: python3.12 tools/addon.py collect --platform linux-${{ matrix.arch }}
+      - uses: actions/upload-artifact@v5
+        with:
+          name: addons-linux-${{ matrix.arch }}
+          path: out/*
+          if-no-files-found: ignore
+
+  publish:
+    name: Publish new versions
+    needs: [plan, build, build-linux]
+    if: github.event_name == 'push' && github.ref == 'refs/heads/main' && needs.plan.outputs.new != ''
+    runs-on: ubuntu-latest
+    concurrency: publish
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          ref: main  # with the newest list; another run may have added to it
+      - uses: actions/setup-python@v6
+        with:
+          python-version: "3.12"
+      - uses: actions/download-artifact@v6
+        with:
+          pattern: addons-*
+          path: ${{ runner.temp }}/files
+          merge-multiple: true
+      - name: Publish and list them
+        env:
+          GH_TOKEN: ${{ github.token }}
+          FILES: ${{ runner.temp }}/files
+        run: |
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          python tools/addon.py publish --files "$FILES"
