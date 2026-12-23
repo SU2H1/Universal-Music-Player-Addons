@@ -5,10 +5,14 @@
 * data/model.bin     the weights of Spleeter's 2-stem model (Deezer, MIT licence), which take the
                      singer out of a song: 16-bit floats, from the ONNX conversion of the sherpa-onnx
                      project (k2-fsa), checked by SHA-256.
+* data/ear.bin       the weights of YAMNet (Google, Apache License 2.0), which tell the singer from a
+                     guitar: as the player's own repository has them (one byte each), and from
+                     Google's file those of the three sounds the add-on asks for, both checked by
+                     SHA-256.
 * data/readings.bin  the readings of Japanese words for the small kana above the kanji: the
                      IPA dictionary (mecab-ipadic, NAIST licence), checked by SHA-256.
 
-Both are made the same way every time, so the add-on's file can be built again.
+All are made the same way every time, so the add-on's file can be built again.
 """
 import hashlib
 import io
@@ -31,6 +35,15 @@ DICT_COMMIT = "61b90ba6e669dc2d7d533d4a80d206f3b31d52b1"
 DICT_URL = f"https://github.com/taku910/mecab/archive/{DICT_COMMIT}.tar.gz"
 # (the archive's own bytes may change when GitHub packs it again: the files read are checked)
 DICT_SHA = "e508a855ab63541c7093c0e0dbe5b08bb0a98ddafb8bcbfd103f3c129a80f74e"
+EAR_COMMIT = "0a78391dd941cf49c88634e29e2b76a39bb91552"
+EAR_URL = f"https://raw.githubusercontent.com/SU2H1/Universal-Music-Player/{EAR_COMMIT}/assets/moodnet/yamnet.bin"
+EAR_SHA = "46eb36984766ea2ee89bc22f0823e18bfec8c7b3cb70b085eb98b9a11bdde571"
+SOUNDS_URL = "https://storage.googleapis.com/audioset/yamnet.h5"
+SOUNDS_SHA = "13c3308955bbfaef262f175ac9c40e47b134573a93984f009220dd7cc12a1744"
+# where the last layer (1,024 numbers by 521 sounds, and a bias for each sound) is in that file,
+# and the sounds: Singing, Musical instrument, Song
+SOUNDS_AT, SOUNDS_BIAS_AT, SOUNDS_ALL = 13157944, 15294008, 521
+SOUNDS = (24, 133, 261)
 
 
 def fetch(url, name):
@@ -154,6 +167,18 @@ def model():
     return b"".join(out)
 
 
+def ear():
+    weights = fetch(EAR_URL, "yamnet.bin")
+    check(weights, EAR_SHA, "the listening network")
+    whole = fetch(SOUNDS_URL, "yamnet.h5")
+    check(whole, SOUNDS_SHA, "the listening network's sounds")
+    out = [weights]
+    for sound in SOUNDS:
+        out.append(whole[SOUNDS_BIAS_AT + 4 * sound:][:4])
+        out += [whole[SOUNDS_AT + 4 * (i * SOUNDS_ALL + sound):][:4] for i in range(1024)]
+    return b"".join(out)
+
+
 # ----------------------------------------------------------------- the dictionary ---
 def hiragana(s):
     return "".join(chr(ord(c) - 0x60) if "ァ" <= c <= "ヶ" else c for c in s)
@@ -219,7 +244,7 @@ def readings():
 
 def main():
     os.makedirs(DATA, exist_ok=True)
-    for name, make in (("model.bin", model), ("readings.bin", readings)):
+    for name, make in (("model.bin", model), ("ear.bin", ear), ("readings.bin", readings)):
         path = os.path.join(DATA, name)
         if os.path.exists(path):
             print(f"{name} is there already")

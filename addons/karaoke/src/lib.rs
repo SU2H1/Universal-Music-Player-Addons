@@ -2,15 +2,17 @@
 //! lyrics large with readings, and a score for the singing at the microphone.
 //!
 //! * `wave`, `net`, `separate`: the song's sound and the network that finds the voice in it;
+//! * `ear`, `singer`: whether it is the singer who is heard in it, or a guitar;
 //! * `pitch`, `melody`: the notes to sing, read from that voice; `readings`, `words`: the lyrics
 //!   with furigana and a time for each piece;
 //! * `sound`: what is heard; `mic`, `score`: what is sung, and how well;
 //! * `screen`, `look`, `text`: what is shown (Karaoke is the whole screen: the player draws no
 //!   bar and no list of its own); this file ties them to the player (`Karaoke`).
 //!
-//! A song is prepared in a thread of its own when the screen opens with it (about five
+//! A song is prepared in a thread of its own when the screen opens with it (about six
 //! seconds for each minute of music on four cores; the music waits); nothing is kept on the disk.
 
+pub mod ear;
 pub mod look;
 pub mod melody;
 pub mod mic;
@@ -20,6 +22,7 @@ pub mod readings;
 pub mod score;
 pub mod screen;
 pub mod separate;
+pub mod singer;
 pub mod sound;
 pub mod text;
 pub mod wave;
@@ -36,6 +39,7 @@ use std::time::{Duration, Instant};
 use ump_addon::json::{obj, parse, Value};
 use ump_addon::{export_addon, Addon, Host, LOG_WARNING};
 
+use ear::Ear;
 use look::{Entry, Found, Grid, Setup, Steering};
 use melody::Melody;
 use mic::{Clock, Mic, Trouble};
@@ -52,16 +56,25 @@ use words::Line;
 static MODEL: &[u8] = include_bytes!("../data/model.bin");
 #[cfg(karaoke_data)]
 static READINGS: &[u8] = include_bytes!("../data/readings.bin");
+#[cfg(karaoke_data)]
+static EAR: &[u8] = include_bytes!("../data/ear.bin");
 #[cfg(not(karaoke_data))]
 static MODEL: &[u8] = &[];
 #[cfg(not(karaoke_data))]
 static READINGS: &[u8] = &[];
+#[cfg(not(karaoke_data))]
+static EAR: &[u8] = &[];
 
 const KEYS: i32 = 6;
 
 fn network() -> Option<&'static Net> {
     static NET: OnceLock<Option<Net>> = OnceLock::new();
     NET.get_or_init(|| Net::read(MODEL)).as_ref()
+}
+
+fn listener() -> Option<&'static Ear> {
+    static EARS: OnceLock<Option<Ear>> = OnceLock::new();
+    EARS.get_or_init(|| Ear::read(EAR)).as_ref()
 }
 
 fn dictionary() -> Option<&'static Dictionary> {
@@ -82,6 +95,29 @@ pub struct Song {
     pub pages: Vec<(f64, f64)>,
 }
 
+/// The notes to sing and the lyrics' lines, from the voice's `line`: only what the singer
+/// sings, not the instruments the voice still holds (`odds` of `singer.rs`).
+fn sung(line: &pitch::Line, flux: &[f32], odds: &[f32], lyrics: &str, length: f64) -> (Melody, Vec<Line>) {
+    let read = |more: &dyn Fn(f64) -> f32, allowed: &dyn Fn(f64) -> bool| {
+        let sings = singer::sings(odds, more);
+        let pitch = line.pitch.iter().zip(sings).map(|(p, s)| p.filter(|_| s)).collect();
+        melody::read(&pitch::Line { pitch, level: line.level.clone() }, flux, separate::VOICE_RATE, allowed)
+    };
+    // the words first: they say where the singer is to be heard, and only what is sung in a
+    // line is a note to sing (not the choirs and shouts between the lines)
+    let all = read(&|_| 0.0, &|_| true);
+    let lines = words::lines(lyrics, dictionary(), &all, length);
+    if lines.is_empty() {
+        return (all, lines);
+    }
+    let within = |at: f64| {
+        let i = lines.partition_point(|l| l.start - 0.15 <= at);
+        i > 0 && at < lines[i - 1].end + 0.3
+    };
+    let melody = read(&|at| if within(at) { singer::IN_A_LINE } else { 0.0 }, &within);
+    (melody, lines)
+}
+
 /// Prepares a song: `lyrics` is its .lrc text ("": none).
 pub fn prepare(ffmpeg: &str, path: &str, lyrics: &str, stop: &AtomicBool, progress: &(dyn Fn(f32) + Sync)) -> Result<Song, T> {
     let net = network().ok_or(T::NoData)?;
@@ -91,23 +127,18 @@ pub fn prepare(ffmpeg: &str, path: &str, lyrics: &str, stop: &AtomicBool, progre
         return Err(T::TooLong);
     }
     progress(0.1);
-    let parts = separate::separate(net, &x, stop, &|p| progress(0.1 + 0.75 * p)).ok_or(T::Failed)?;
+    let parts = separate::separate(net, &x, stop, &|p| progress(0.1 + 0.68 * p)).ok_or(T::Failed)?;
+    let song = singer::small(&x);
     drop(x);
     let line = pitch::track(&parts.voice, separate::VOICE_RATE);
     let flux = melody::flux(&parts.voice);
-    progress(0.93);
-    // the words first: with them only what is sung in a line is a note to sing (not the
-    // choirs and shouts between the lines)
-    let all = melody::read(&line, &flux, separate::VOICE_RATE, |_| true);
-    let lines = words::lines(lyrics, dictionary(), &all, length);
-    let melody = if lines.is_empty() {
-        all
-    } else {
-        melody::read(&line, &flux, separate::VOICE_RATE, |at| {
-            let i = lines.partition_point(|l| l.start - 0.15 <= at);
-            i > 0 && at < lines[i - 1].end + 0.3
-        })
-    };
+    progress(0.84);
+    let odds = singer::odds(listener(), &line, &parts.voice, &song, stop);
+    if stop.load(Ordering::Relaxed) {
+        return Err(T::Failed);
+    }
+    progress(0.96);
+    let (melody, lines) = sung(&line, &flux, &odds, lyrics, length);
     let pages = screen::pages(&melody, &lines);
     Ok(Song { mask: parts.mask, melody, lines, pages })
 }
@@ -840,6 +871,35 @@ mod tests {
             hear(&mut sung, s(at));
         }
         assert_eq!(sung.iter().map(|s| s.at).collect::<Vec<_>>(), [0.5, 1.1]);
+    }
+
+    /// A line of lyrics, a guitar solo right after it, and a line again.
+    #[test]
+    fn a_solo_gives_no_notes_to_sing() {
+        let step = pitch::seconds(1, separate::VOICE_RATE);
+        let n = (14.0 / step) as usize;
+        let at = |f: usize| f as f64 * step;
+        // (sung on C and D, played an octave higher)
+        let part = |t: f64| match t {
+            t if (1.0..4.0).contains(&t) => Some((if t < 2.5 { 60.0 } else { 62.0 }, 3.0)),
+            t if (4.1..9.0).contains(&t) => Some((74.0 + (t * 2.0).floor() as f32 % 3.0, -3.0)),
+            t if (10.0..13.0).contains(&t) => Some((60.0, 3.0)),
+            _ => None,
+        };
+        let line = pitch::Line { pitch: (0..n).map(|f| part(at(f)).map(|p| p.0)).collect(), level: vec![-20.0; n] };
+        let odds: Vec<f32> = (0..n).map(|f| part(at(f)).map_or(0.0, |p| p.1)).collect();
+        let flux = vec![0.0; n];
+        for lyrics in ["", "[00:01.00]Sing it to me now\n[00:10.00]And again once more"] {
+            let (m, lines) = sung(&line, &flux, &odds, lyrics, 14.0);
+            let heights: Vec<i32> = m.notes.iter().map(|n| n.semitone).collect();
+            assert_eq!(heights, [60, 62, 60], "{lyrics:?} {:?}", m.notes);
+            assert!((m.notes[1].end - 4.0).abs() < 0.1, "{:?}", m.notes);
+            // the line's words do not wait for the solo to end
+            assert!(lines.first().is_none_or(|l| (l.end - 4.0).abs() < 0.2), "{lines:?}");
+        }
+        // without the listening network everything the voice holds is there
+        let (m, _) = sung(&line, &flux, &vec![0.0; n], "", 14.0);
+        assert!(m.notes.iter().any(|n| n.semitone > 70));
     }
 
     /// Sing again on the score: the player still tells the song's end until it plays again.

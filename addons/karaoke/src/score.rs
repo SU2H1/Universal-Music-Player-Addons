@@ -28,7 +28,8 @@ pub const SECTIONS: usize = 6;
 
 #[derive(Clone, Debug, Default)]
 pub struct Judged {
-    /// for each note begun: how much of it was hit (0 to 1); None: still to come
+    /// for each note begun: how much of it was hit (0 to 1, and 1 as soon as a part of it was
+    /// sung right); None: still to come
     pub notes: Vec<Option<f32>>,
     pub marks: Vec<(Technique, f64)>,
     /// each 0 to 1
@@ -62,6 +63,24 @@ pub fn off(pitch: f32, target: f32) -> f32 {
 /// A sound's worth at a distance from its note: all within half a semitone, none past 1.2.
 fn worth(d: f32) -> f32 {
     ((1.2 - d.abs()) / 0.7).clamp(0.0, 1.0)
+}
+
+/// How long a note must be sung right in one go to count whole: a bit of it, but more than a
+/// slide that only passes its height.
+const PART_S: f64 = 0.12;
+
+/// The longest time the voice stays on a note of height `target` without leaving it (a
+/// consonant or a tremble may break it for a moment).
+fn held(mine: &[Sung], target: f32) -> f64 {
+    let (mut best, mut from, mut last) = (0.0f64, f64::MIN, f64::MIN);
+    for s in mine.iter().filter(|s| s.pitch.is_some_and(|p| worth(off(p, target)) > 0.6)) {
+        if s.at - last > 0.05 {
+            from = s.at;
+        }
+        last = s.at;
+        best = best.max(last - from);
+    }
+    best
 }
 
 /// The part of the song (0 to 5) a moment belongs to.
@@ -257,7 +276,9 @@ pub fn judge(melody: &Melody, sung: &[Sung], late: f64, now: f64) -> Judged {
         // consonants have no pitch and a voice takes a moment to arrive: three quarters are enough
         let done = ((now - late - n.start) / n.length()).clamp(0.0, 1.0);
         let whole = (n.length() * done / step).max(1.0) as f32;
-        let h = (good / (whole * 0.75).max(1.0)).min(1.0);
+        // (a note sung right in part is given whole)
+        let part = held(mine, target) >= PART_S.min(n.length() * 0.5);
+        let h = if part { 1.0 } else { (good / (whole * 0.75).max(1.0)).min(0.99) };
         out.notes[i] = Some(h);
         if done < 1.0 {
             continue;
@@ -391,6 +412,20 @@ mod tests {
         let half = judge(&m, &sing(&m, 0.0, |_, _| Some(0.0)), 0.0, 10.7);
         assert!(half.notes[11].is_some() && half.notes[13].is_none());
         assert!(half.sections[0].is_some() && half.sections[5].is_none());
+    }
+
+    #[test]
+    fn a_part_sung_right_gives_the_whole_note() {
+        let m = melody();
+        // only the first quarter of each note is right
+        let part = judge(&m, &sing(&m, 0.0, |_, t| Some(if t < 0.17 { 0.1 } else { 3.0 })), 0.0, 21.0);
+        assert!(part.notes.iter().all(|n| *n == Some(1.0)), "{:?}", part.notes);
+        // it is given while the note still sounds
+        let soon = judge(&m, &sing(&m, 0.0, |_, _| Some(0.1)).into_iter().filter(|s| s.at < 1.2).collect::<Vec<_>>(), 0.0, 1.2);
+        assert_eq!(soon.notes[0], Some(1.0));
+        // sliding past the height of a note is not singing it
+        let slide = judge(&m, &sing(&m, 0.0, |_, t| Some((t * 25.0) as f32 - 5.5)), 0.0, 21.0);
+        assert!(slide.notes.iter().all(|n| n.is_some_and(|n| n < 0.4)), "{:?}", slide.notes);
     }
 
     #[test]
