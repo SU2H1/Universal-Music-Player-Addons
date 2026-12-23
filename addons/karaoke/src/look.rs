@@ -432,6 +432,14 @@ impl Paint {
         self.pill("setup", (w - 418.0 * u, y, 194.0 * u, tall), Icon::Mic, T::Setup, false);
     }
 
+    /// The button over the bar in a part without lyrics.
+    pub fn skipping(&mut self) {
+        let u = self.whole();
+        let (w, h) = self.full;
+        let (wide, tall) = (270.0 * u, 50.0 * u);
+        self.pill("skip", ((w - wide) / 2.0, h - BOTTOM * u - tall - 22.0 * u, wide, tall), Icon::Next, T::Skip, true);
+    }
+
     /// The buttons under the score.
     pub fn after(&mut self, next: bool) {
         let u = self.whole();
@@ -558,6 +566,7 @@ mod tests {
                 p.choice(&Grid::new(w, h, true), "", Some(&songs(4)), Some((&song, "back", T::GoOn)));
                 p.top(true, Some(("A", "B")), true);
                 p.steering(&Steering { playing: true, at: 3.0, duration: 200.0, seeking: None, key: -2, keys: 6, vocals: 100.0 });
+                p.skipping();
                 p.after(true);
                 p.setup(&Setup { microphones: &mics, microphone: "Microphone 3", myself: 20.0, background: "/v/sea.mp4" });
                 let mut keys = vec![];
@@ -572,7 +581,7 @@ mod tests {
                     assert!(!keys.contains(&key) || key == "choose" || key == "again", "{key} is there twice");
                     keys.push(key);
                 }
-                for key in ["query", "songs:", "back", "choose", "full", "close", "seek", "play", "again", "down", "keep", "up", "singer", "vocals", "setup", "finish", "next", "microphones", "myself", "background", "cover"] {
+                for key in ["query", "songs:", "back", "choose", "full", "close", "seek", "play", "again", "down", "keep", "up", "singer", "vocals", "setup", "finish", "skip", "next", "microphones", "myself", "background", "cover"] {
                     assert!(keys.iter().any(|k| k == key), "{key} is there: {keys:?}");
                 }
             }

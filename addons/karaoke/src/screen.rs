@@ -366,7 +366,7 @@ fn shown(lines: &[Line], now: f64) -> Vec<(usize, usize)> {
     let mut out = vec![];
     if let Some(i) = next.checked_sub(1) {
         let follows = lines.get(next).is_some_and(|n| n.start - lines[i].end < 5.0);
-        if follows || now < lines[i].end + 1.5 {
+        if follows || now < lines[i].end + STAYS_S {
             out.push(i);
         }
     }
@@ -379,6 +379,46 @@ fn shown(lines: &[Line], now: f64) -> Vec<(usize, usize)> {
     }
     out.into_iter().map(|i| (i, i % 2)).collect()
 }
+
+/// Where a part without lyrics can be left for.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Skip {
+    /// a second of the song, a little before the next line
+    To(f64),
+    /// nothing more is sung: the score
+    End,
+}
+
+/// A jump leaves this much time to read the next line (it is on the screen from five seconds
+/// before), and is offered only where it saves more than `WORTH_S`.
+const READY_S: f64 = 4.0;
+const WORTH_S: f64 = 3.0;
+
+/// The jump over the part without lyrics the song is in at `now`: its beginning, a solo or its
+/// end (None: a line is being sung, or the next one is near).  In a song without lyrics the
+/// notes to sing stand for them.
+pub fn skip(lines: &[Line], notes: &[Note], now: f64, length: f64) -> Option<Skip> {
+    // the end of what was sung last, and the beginning of what comes next
+    let (last, next) = if lines.is_empty() {
+        let i = notes.partition_point(|n| n.start <= now);
+        (i.checked_sub(1).map(|i| notes[i].end), notes.get(i).map(|n| n.start))
+    } else {
+        let i = lines.partition_point(|l| l.start <= now);
+        // (a line stays on the screen for a moment)
+        (lines[..i].iter().map(|l| l.end + STAYS_S).reduce(f64::max), lines.get(i).map(|l| l.start))
+    };
+    if last.is_some_and(|l| now < l) {
+        return None;
+    }
+    match next {
+        Some(n) => Some(n - READY_S).filter(|to| to - now > WORTH_S).map(Skip::To),
+        // (without notes there is no score)
+        None => (!notes.is_empty() && length - now > WORTH_S).then_some(Skip::End),
+    }
+}
+
+/// How long the last line before a pause stays after it was sung.
+const STAYS_S: f64 = 1.5;
 
 /// The pitch bar's pages: each begins a little before its first note and holds whole lines
 /// (or phrases) of up to eight seconds.
@@ -479,6 +519,28 @@ mod tests {
         assert_eq!(at(36.0), [(3, 1), (4, 0)]);
         assert_eq!(at(44.0), [(4, 0)]);
         assert_eq!(at(50.0), []);
+    }
+
+    #[test]
+    fn parts_without_lyrics_can_be_skipped() {
+        let l = [line(20.0, 23.0), line(24.0, 27.0), line(33.0, 36.0), line(60.0, 63.0)];
+        let n = [Note { start: 20.0, end: 63.0, semitone: 60 }];
+        let at = |now| skip(&l, &n, now, 90.0);
+        // the beginning, until the first line is near
+        assert_eq!([at(-0.1), at(12.9), at(13.1), at(17.0)], [Some(Skip::To(16.0)), Some(Skip::To(16.0)), None, None]);
+        // not while a line is sung or still on the screen, nor in a short pause
+        assert_eq!([at(21.0), at(23.5), at(27.5), at(29.0)], [None; 4]);
+        // the solo, whatever the melody holds there
+        assert_eq!([at(37.0), at(38.0), at(56.0)], [None, Some(Skip::To(56.0)), None]);
+        // where a jump lands nothing more is skipped, and its line is on the screen
+        assert_eq!(shown(&l, 56.0), [(3, 1)]);
+        // the end
+        assert_eq!([at(64.0), at(65.0), at(88.0)], [None, Some(Skip::End), None]);
+        assert_eq!(skip(&l, &[], 65.0, 90.0), None);
+        // without lyrics the notes say where the singer rests
+        let n = [Note { start: 5.0, end: 6.0, semitone: 60 }, Note { start: 30.0, end: 31.0, semitone: 60 }];
+        assert_eq!([5.5, 6.5, 32.0].map(|t| skip(&[], &n, t, 60.0)), [None, Some(Skip::To(26.0)), Some(Skip::End)]);
+        assert_eq!(skip(&[], &[], 6.0, 60.0), None);
     }
 
     #[test]

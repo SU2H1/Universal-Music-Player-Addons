@@ -1,5 +1,11 @@
 # Karaoke
 
+## 1.4.0
+
+**Skip instrumental** jumps over the parts without lyrics. It appears above the bar at the bottom while nobody sings: in the song's beginning and in a solo it goes to four seconds before the next line, so there is time to read it, and after the last line it goes to the score. The score stays the same, since there is nothing to sing in these parts. In a song without synced lyrics it goes by the notes to sing. It is not shown where it would save less than three seconds.
+
+It needs Universal Music Player 2.47.0 or later.
+
 ## 1.3.0
 
 The notes to sing are the singer's. Guitar solos and other instruments that sound like a voice were shown as notes too, most of all in songs without synced lyrics and right after a line. Karaoke now listens to what sings and what plays, and leaves out what is not the singer. In 84 songs whose singer was also recorded alone, about four fifths of the instruments' notes are gone and 97 in 100 of the sung ones stay, so a part of a solo can still slip through, and a very quiet or unusual voice can lose a note. Preparing a song takes a few seconds longer.
