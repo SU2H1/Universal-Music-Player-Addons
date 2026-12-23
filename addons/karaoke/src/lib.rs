@@ -181,6 +181,9 @@ pub struct Karaoke {
     stop: Arc<AtomicBool>,
     /// the song was told to begin (once it is ready)
     begun: bool,
+    /// the song was over when it was told to begin: until it plays, what the player tells is
+    /// about its end
+    anew: bool,
     /// the result is on the screen
     finished: bool,
     mic: Option<Mic>,
@@ -221,6 +224,7 @@ impl Karaoke {
             artist: String::new(),
             stop: Arc::default(),
             begun: false,
+            anew: false,
             finished: false,
             mic: None,
             mics: vec![],
@@ -254,6 +258,7 @@ impl Karaoke {
         self.judged_at = None;
         self.finished = false;
         self.begun = true;
+        self.anew = true;
         self.ask("play_song", vec![("path", path.into()), ("position", 0.0.into())]);
     }
 
@@ -394,6 +399,11 @@ impl Karaoke {
                 self.take(song);
             }
         }
+        // (sung again: the player has not begun yet, and the end of the song is not a new score)
+        self.anew &= ended;
+        if self.anew {
+            (playing, position) = (false, 0.0);
+        }
         // what is heard left the transforms a window later than it went in
         let rate = self.shared.rate.load(Ordering::Relaxed);
         let now = position - if rate > 0 { sound::late(rate) } else { 0.0 };
@@ -429,6 +439,7 @@ impl Karaoke {
                 if !self.begun {
                     self.begin(&path);
                 }
+                let ended = ended && !self.anew;
                 self.judge(&song, now, ended);
                 if ended && !self.finished && !song.melody.notes.is_empty() {
                     self.finished = true;
@@ -782,5 +793,30 @@ mod tests {
             hear(&mut sung, s(at));
         }
         assert_eq!(sung.iter().map(|s| s.at).collect::<Vec<_>>(), [0.5, 1.1]);
+    }
+
+    /// Sing again on the score: the player still tells the song's end until it plays again.
+    #[test]
+    fn singing_again_after_the_end_begins_the_song() {
+        let mut k = Karaoke::new(unsafe { Host::from_raw(std::ptr::null()) });
+        let melody = Melody { notes: vec![melody::Note { start: 1.0, end: 2.0, semitone: 60 }], ..Melody::default() };
+        let song = Song { mask: Mask::flat(4, 0), melody, lines: vec![], pages: vec![] };
+        *lock(&k.shared.song) = ("/a.flac".into(), Ready::Yes(Arc::new(song)));
+        (k.open, k.on, k.begun) = (true, true, true);
+        let frame = |state: &str, at: f64, ended: bool| {
+            parse(&format!(r#"{{"event": "frame", "state": "{state}", "position": {at}, "duration": 9, "ended": {ended}, "song": {{"path": "/a.flac"}}}}"#)).unwrap()
+        };
+        let again = parse(r#"{"key": "again", "value": true}"#).unwrap();
+        k.stage(&frame("playing", 8.9, false));
+        assert!(!k.finished);
+        k.stage(&frame("stopped", 9.0, true));
+        assert!(k.finished);
+        k.input(&again);
+        for (state, at, ended) in [("stopped", 9.0, true), ("stopped", 9.0, true), ("playing", 0.1, false), ("playing", 8.9, false)] {
+            k.stage(&frame(state, at, ended));
+            assert!(!k.finished, "{state} {at}");
+        }
+        k.stage(&frame("stopped", 9.0, true));
+        assert!(k.finished);
     }
 }
