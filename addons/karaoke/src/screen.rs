@@ -12,10 +12,10 @@ use crate::words::Line;
 /// The seconds a page of the pitch bar shows.
 const PAGE_S: f64 = 8.0;
 
-const WHITE: &str = "#ffffff";
-const SOFT: &str = "#ffffffb0";
+pub const WHITE: &str = "#ffffff";
+pub const SOFT: &str = "#ffffffb0";
 const PANEL: &str = "#0b1020b8";
-const GOOD: &str = "#ffd84a";
+pub const GOOD: &str = "#ffd84a";
 const POOR: &str = "#ff6a4d";
 const VOICE: &str = "#7df3ff";
 const NOW: &str = "#ffe14d";
@@ -24,43 +24,53 @@ const TO_SING: &str = "#ffffff";
 const FILLED: &str = "#2f9bff";
 const EDGE: &str = "#101426";
 
-fn num(v: f64) -> Value {
+pub fn num(v: f64) -> Value {
     Value::Num((v * 100.0).round() / 100.0)
 }
 
-fn s(v: &str) -> Value {
+pub fn s(v: &str) -> Value {
     Value::Str(v.to_string())
 }
 
 /// The shapes of one picture.
 pub struct Paint {
     pub shapes: Vec<Value>,
-    w: f64,
-    h: f64,
-    ja: bool,
+    /// the part of the screen drawn on: its height and where it begins
+    pub w: f64,
+    pub h: f64,
+    top: f64,
+    /// the whole screen
+    pub full: (f64, f64),
+    pub ja: bool,
 }
 
 /// A rectangle: left, top, width, height.
-type Area = (f64, f64, f64, f64);
+pub type Area = (f64, f64, f64, f64);
 
 impl Paint {
     pub fn new(w: f64, h: f64, ja: bool) -> Paint {
-        Paint { shapes: vec![], w: w.max(200.0), h: h.max(150.0), ja }
+        let full = (w.max(200.0), h.max(150.0));
+        Paint { shapes: vec![], w: full.0, h: full.1, top: 0.0, full, ja }
     }
 
-    fn t(&self, t: T) -> &'static str {
+    /// From now on heights are those of the part of the screen that begins at `top` and is `h` high.
+    pub fn within(&mut self, top: f64, h: f64) {
+        (self.top, self.h) = (top, h.max(100.0));
+    }
+
+    pub fn t(&self, t: T) -> &'static str {
         text(self.ja, t)
     }
 
-    fn rect(&mut self, (x, y, w, h): Area, round: f64, fill: &str) {
-        self.shapes.push(obj(vec![("kind", s("rect")), ("x", num(x)), ("y", num(y)), ("w", num(w)), ("h", num(h)), ("round", num(round)), ("fill", s(fill))]));
+    pub fn rect(&mut self, (x, y, w, h): Area, round: f64, fill: &str) {
+        self.shapes.push(obj(vec![("kind", s("rect")), ("x", num(x)), ("y", num(self.top + y)), ("w", num(w)), ("h", num(h)), ("round", num(round)), ("fill", s(fill))]));
     }
 
     fn frame(&mut self, (x, y, w, h): Area, round: f64, line: &str, thick: f64) {
         self.shapes.push(obj(vec![
             ("kind", s("rect")),
             ("x", num(x)),
-            ("y", num(y)),
+            ("y", num(self.top + y)),
             ("w", num(w)),
             ("h", num(h)),
             ("round", num(round)),
@@ -69,24 +79,34 @@ impl Paint {
         ]));
     }
 
-    fn path(&mut self, points: &[(f64, f64)], line: &str, thick: f64) {
+    pub fn path(&mut self, points: &[(f64, f64)], line: &str, thick: f64) {
         if points.len() > 1 {
-            let p = points.iter().flat_map(|p| [num(p.0), num(p.1)]).collect();
+            let p = points.iter().flat_map(|p| [num(p.0), num(self.top + p.1)]).collect();
             self.shapes.push(obj(vec![("kind", s("path")), ("points", Value::Arr(p)), ("line", s(line)), ("thick", num(thick))]));
         }
     }
 
-    fn text(&mut self, x: f64, y: f64, size: f64, align: &str, color: &str, text: &str) {
+    /// A filled shape without dents.
+    pub fn solid(&mut self, points: &[(f64, f64)], fill: &str) {
+        let p = points.iter().flat_map(|p| [num(p.0), num(self.top + p.1)]).collect();
+        self.shapes.push(obj(vec![("kind", s("path")), ("points", Value::Arr(p)), ("fill", s(fill))]));
+    }
+
+    pub fn circle(&mut self, x: f64, y: f64, r: f64, fill: &str) {
+        self.shapes.push(obj(vec![("kind", s("circle")), ("x", num(x)), ("y", num(self.top + y)), ("r", num(r)), ("fill", s(fill))]));
+    }
+
+    pub fn text(&mut self, x: f64, y: f64, size: f64, align: &str, color: &str, text: &str) {
         self.text_in(x, y, self.w, size, align, color, text);
     }
 
     /// A text made smaller when it is wider than `wide`.
     #[allow(clippy::too_many_arguments)]
-    fn text_in(&mut self, x: f64, y: f64, wide: f64, size: f64, align: &str, color: &str, text: &str) {
+    pub fn text_in(&mut self, x: f64, y: f64, wide: f64, size: f64, align: &str, color: &str, text: &str) {
         self.shapes.push(obj(vec![
             ("kind", s("text")),
             ("x", num(x)),
-            ("y", num(y)),
+            ("y", num(self.top + y)),
             ("size", num(size)),
             ("align", s(align)),
             ("fill", s(color)),
@@ -100,16 +120,6 @@ impl Paint {
         let size = (self.h * 0.034).clamp(13.0, 26.0);
         self.rect((self.w * 0.12, y - size * 1.4, self.w * 0.76, size * 2.8), size * 0.6, PANEL);
         self.text(self.w * 0.5, y, size, "center", WHITE, words);
-    }
-
-    pub fn preparing(&mut self, share: f32, title: &str, artist: &str) {
-        let (w, h) = (self.w, self.h);
-        self.text(w * 0.5, h * 0.36, h * 0.07, "center", WHITE, title);
-        self.text(w * 0.5, h * 0.45, h * 0.04, "center", SOFT, artist);
-        self.message(h * 0.62, &format!("{} {}%", self.t(T::Preparing), (share * 100.0).round()));
-        let (x, y, l) = (w * 0.3, h * 0.72, w * 0.4);
-        self.rect((x, y, l, 6.0), 3.0, "#ffffff40");
-        self.rect((x, y, l * share.clamp(0.0, 1.0) as f64, 6.0), 3.0, GOOD);
     }
 
     /// The song's name before the first line.
@@ -292,7 +302,7 @@ impl Paint {
             self.shapes.push(obj(vec![
                 ("kind", s("lyric")),
                 ("x", num(if side == 0 { self.w * 0.06 } else { self.w * 0.94 })),
-                ("y", num(y)),
+                ("y", num(self.top + y)),
                 ("w", num(self.w * 0.88)),
                 ("size", num(self.h * 0.088)),
                 ("align", s(if side == 0 { "left" } else { "right" })),

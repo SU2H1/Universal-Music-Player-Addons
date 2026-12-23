@@ -5,11 +5,13 @@
 //! * `pitch`, `melody`: the notes to sing, read from that voice; `readings`, `words`: the lyrics
 //!   with furigana and a time for each piece;
 //! * `sound`: what is heard; `mic`, `score`: what is sung, and how well;
-//! * `screen`, `text`: what is shown; this file ties them to the player (`Karaoke`).
+//! * `screen`, `look`, `text`: what is shown (Karaoke is the whole screen: the player draws no
+//!   bar and no list of its own); this file ties them to the player (`Karaoke`).
 //!
 //! A song is prepared in a thread of its own when the screen opens with it (about five
 //! seconds for each minute of music on four cores; the music waits); nothing is kept on the disk.
 
+pub mod look;
 pub mod melody;
 pub mod mic;
 pub mod net;
@@ -34,6 +36,7 @@ use std::time::{Duration, Instant};
 use ump_addon::json::{obj, parse, Value};
 use ump_addon::{export_addon, Addon, Host, LOG_WARNING};
 
+use look::{Entry, Found, Grid, Setup, Steering};
 use melody::Melody;
 use mic::{Clock, Mic, Trouble};
 use net::Net;
@@ -173,8 +176,18 @@ pub struct Karaoke {
     chosen: Option<String>,
     /// the player's own songs follow (not one song chosen here)
     follow: bool,
-    /// the player has a song that could be sung
-    current: bool,
+    /// what the player told with the last picture: the music plays, how long the song is, the
+    /// window is full screen
+    playing: bool,
+    duration: f64,
+    full: bool,
+    /// the words in the search box and the songs that match them
+    query: String,
+    found: Option<Found>,
+    /// the place in the song (0 to 1) the user drags the slider to
+    seeking: Option<f64>,
+    /// the panel for the microphone and the background is open
+    setup: bool,
     title: String,
     artist: String,
     /// stops the preparing of a song that is no longer asked for
@@ -219,7 +232,13 @@ impl Karaoke {
             resting: false,
             chosen: None,
             follow: false,
-            current: false,
+            playing: false,
+            duration: 0.0,
+            full: false,
+            query: String::new(),
+            found: None,
+            seeking: None,
+            setup: false,
             title: String::new(),
             artist: String::new(),
             stop: Arc::default(),
@@ -289,8 +308,8 @@ impl Karaoke {
     }
 
     /// The user chose a song of the list: it is prepared, then played from its beginning.
-    fn choose(&mut self, song: &Value) {
-        let path = song.str_of("path").to_string();
+    fn choose(&mut self, song: &Entry) {
+        let path = song.path.clone();
         if path.is_empty() {
             return;
         }
@@ -302,17 +321,17 @@ impl Karaoke {
         if ready {
             self.begin(&path);
         } else {
-            self.take(song);
+            self.prepare(song);
         }
         self.chosen = Some(path);
     }
 
     /// A new song on the screen: it is prepared while the music waits.
-    fn take(&mut self, song: &Value) {
+    fn prepare(&mut self, song: &Entry) {
         self.perform(true);
-        let path = song.str_of("path").to_string();
-        self.title = song.str_of("title").to_string();
-        self.artist = song.str_of("artist").to_string();
+        let path = song.path.clone();
+        self.title = song.title.clone();
+        self.artist = song.artist.clone();
         self.stop.store(true, Ordering::Relaxed);
         self.stop = Arc::default();
         self.begun = false;
@@ -352,6 +371,8 @@ impl Karaoke {
         self.stop.store(true, Ordering::Relaxed);
         self.perform(false);
         (self.choosing, self.resting, self.chosen) = (false, false, None);
+        (self.setup, self.seeking, self.found) = (false, None, None);
+        self.query.clear();
         *lock(&self.shared.song) = (String::new(), Ready::No);
         lock(&self.shared.sung).clear();
     }
@@ -369,26 +390,30 @@ impl Karaoke {
             // (opened by itself, it begins with the list of songs)
             self.choosing = !std::mem::take(&mut self.asked);
         }
-        let (w, h) = (m.get("width").and_then(Value::as_f64).unwrap_or(1280.0), m.get("height").and_then(Value::as_f64).unwrap_or(720.0));
+        let number = |k: &str| m.get(k).and_then(Value::as_f64);
+        let (w, h) = (number("width").unwrap_or(1280.0), number("height").unwrap_or(720.0));
         let sounds = m.str_of("state") == "playing";
         let mut playing = sounds;
         let mut ended = m.get("ended").and_then(Value::as_bool).unwrap_or(false);
-        let mut position = m.get("position").and_then(Value::as_f64).unwrap_or(0.0);
+        let mut position = number("position").unwrap_or(0.0);
+        self.full = m.get("full_screen").and_then(Value::as_bool).unwrap_or(false);
+        self.playing = playing;
+        self.duration = number("duration").unwrap_or(0.0);
         let song = m.get("song").filter(|s| !s.str_of("path").is_empty());
         let heard = song.map(|s| s.str_of("path").to_string()).unwrap_or_default();
-        self.current = song.is_some();
         if self.chosen.as_ref() == Some(&heard) {
             self.chosen = None;
         }
+        let mut p = Paint::new(w, h, self.ja);
         if self.choosing {
             let own = lock(&self.shared.song).0.clone();
             let back = !own.is_empty() && self.resting && playing && heard == own;
             self.resting |= !playing;
             if !back {
                 lock(&self.shared.clock).runs = false;
-                return self.list(own.is_empty());
+                return self.list(p, m, &own, song.map(Entry::read));
             }
-            // (the bar's Play goes back to the song)
+            // (the keyboard's Play goes back to the song)
             self.choosing = false;
         }
         if self.chosen.is_some() {
@@ -396,7 +421,7 @@ impl Karaoke {
             (playing, ended, position) = (false, false, 0.0);
         } else if let Some(song) = song {
             if heard != lock(&self.shared.song).0 {
-                self.take(song);
+                self.prepare(&Entry::read(song));
             }
         }
         // (sung again: the player has not begun yet, and the end of the song is not a new score)
@@ -407,7 +432,6 @@ impl Karaoke {
         // what is heard left the transforms a window later than it went in
         let rate = self.shared.rate.load(Ordering::Relaxed);
         let now = position - if rate > 0 { sound::late(rate) } else { 0.0 };
-        let mut p = Paint::new(w, h, self.ja);
         enum Is {
             Empty,
             Soon(f32),
@@ -426,14 +450,17 @@ impl Karaoke {
         };
         let singing = matches!(is, Is::Ready(_)) && self.begun && playing && !self.finished;
         *lock(&self.shared.clock) = Clock { at: now, when: Instant::now(), runs: singing };
+        let (top, height) = look::middle(w, h);
+        p.within(top, height);
+        let mut steers = false;
         match is {
-            Is::Empty => p.message(h * 0.5, self.t(T::Choose)),
-            Is::Not(why) => p.message(h * 0.5, self.t(why)),
+            Is::Empty => p.message(height * 0.5, self.t(T::Choose)),
+            Is::Not(why) => p.message(height * 0.5, self.t(why)),
             Is::Soon(share) => {
                 if sounds {
                     self.ask("pause", vec![]);
                 }
-                p.preparing(share, &self.title, &self.artist);
+                p.preparing(share, &path, &self.title, &self.artist);
             }
             Is::Ready(song) => {
                 if !self.begun {
@@ -447,45 +474,72 @@ impl Karaoke {
                 if self.finished {
                     p.result(&self.judged, &self.title, &self.artist);
                     if self.judged.total <= 0.0 {
-                        p.message(h * 0.549, self.t(T::NotHeard));
+                        p.message(height * 0.549, self.t(T::NotHeard));
                     }
                 } else {
-                    self.sing(&mut p, &song, now, h);
+                    self.sing(&mut p, &song, now, height);
+                    steers = true;
                 }
             }
         }
-        let file = match self.settings.background.as_str() {
-            "" => Value::Null,
-            f => f.into(),
-        };
-        let stage = obj(vec![
-            ("hold", true.into()),
-            ("background", obj(vec![("file", file), ("dim", if self.finished { 0.5 } else { 0.3 }.into())])),
-            ("shapes", Value::Arr(p.shapes)),
-            ("controls", self.controls()),
-        ]);
-        obj(vec![("stage", stage)])
+        let name = Some((self.title.as_str(), self.artist.as_str())).filter(|_| steers);
+        // (the score has its own button to choose another song)
+        p.top(!self.finished, name, self.full);
+        if self.finished {
+            p.after(self.follow);
+        } else if steers {
+            p.steering(&Steering {
+                playing,
+                at: position,
+                duration: self.duration,
+                seeking: self.seeking,
+                key: self.shared.key.load(Ordering::Relaxed),
+                keys: KEYS,
+                vocals: self.settings.vocals,
+            });
+            if self.setup {
+                let microphones = self.microphones();
+                p.setup(&Setup { microphones: &microphones, microphone: &self.settings.microphone, myself: self.settings.myself, background: &self.settings.background });
+            }
+        }
+        self.show(p, if self.finished { 0.5 } else { 0.3 }, true, vec![])
     }
 
-    /// The player's list of songs, to choose the one to sing (`alone`: no song is on the screen
-    /// yet, so the music that may play goes on until one is chosen).
-    fn list(&self, alone: bool) -> Value {
-        let button = |key: &str, title: T| obj(vec![("key", key.into()), ("title", self.t(title).into())]);
-        let buttons = match alone {
-            false => vec![button("back", T::Back)],
-            true if self.current => vec![button("current", T::Current)],
-            true => vec![],
-        };
-        let controls = if buttons.is_empty() { vec![] } else { vec![obj(vec![("kind", "buttons".into()), ("buttons", Value::Arr(buttons))])] };
+    /// The whole screen: the picture, without a bar of the player's.
+    fn show(&self, p: Paint, dim: f64, hold: bool, more: Vec<(&str, Value)>) -> Value {
         let file = Some(self.settings.background.as_str()).filter(|f| !f.is_empty()).map_or(Value::Null, Value::from);
-        let stage = obj(vec![
-            ("hold", (!alone).into()),
-            ("background", obj(vec![("file", file), ("dim", 0.5.into())])),
-            ("shapes", Value::Arr(vec![])),
-            ("songs", obj(vec![("key", "song".into()), ("title", self.t(T::Choose).into())])),
-            ("controls", Value::Arr(controls)),
-        ]);
-        obj(vec![("stage", stage)])
+        let mut stage = vec![("bar", false.into()), ("hold", hold.into()), ("background", obj(vec![("file", file), ("dim", dim.into())])), ("shapes", Value::Arr(p.shapes))];
+        stage.extend(more);
+        obj(vec![("stage", obj(stage))])
+    }
+
+    /// The microphones there are, with the one chosen even while it is not connected.
+    fn microphones(&self) -> Vec<String> {
+        let mut all = self.mics.clone();
+        if !self.settings.microphone.is_empty() && !all.contains(&self.settings.microphone) {
+            all.push(self.settings.microphone.clone());
+        }
+        all
+    }
+
+    /// The list of songs, to choose the one to sing. `own`: the song on the screen before (none:
+    /// the music that may play goes on until one is chosen); `heard`: the player's song.
+    fn list(&mut self, mut p: Paint, m: &Value, own: &str, heard: Option<Entry>) -> Value {
+        let alone = own.is_empty();
+        let waiting = match alone {
+            false => Some((Entry { path: own.to_string(), title: self.title.clone(), artist: self.artist.clone(), duration: 0.0 }, "back", T::GoOn)),
+            true => heard.map(|h| (h, "current", T::Current)),
+        };
+        let grid = Grid::new(p.full.0, p.full.1, waiting.is_some());
+        if let Some(found) = m.get("songs") {
+            self.found = Some(Found::read(found));
+        }
+        p.choice(&grid, &self.query, self.found.as_ref(), waiting.as_ref().map(|(e, key, name)| (e, *key, *name)));
+        p.top(false, None, self.full);
+        let scrolled = m.get("scroll").and_then(|s| s.get(&look::list_key(&self.query))).and_then(Value::as_f64).unwrap_or(0.0);
+        let (from, count) = grid.wanted(scrolled);
+        let find = obj(vec![("query", self.query.as_str().into()), ("from", (from as f64).into()), ("count", (count as f64).into())]);
+        self.show(p, 0.4, !alone, vec![("find", find)])
     }
 
     fn sing(&self, p: &mut Paint, song: &Song, now: f64, h: f64) {
@@ -530,59 +584,12 @@ impl Karaoke {
         self.judged = score::judge(&song.melody, &sung, self.late, if all { f64::MAX } else { now });
     }
 
-    fn controls(&self) -> Value {
-        let button = |key: &str, title: &str, on: bool| obj(vec![("key", key.into()), ("title", title.into()), ("on", on.into())]);
-        let buttons = |b: Vec<Value>| obj(vec![("kind", "buttons".into()), ("buttons", Value::Arr(b))]);
-        let number = |key: &str, label: &str, value: f32| {
-            obj(vec![
-                ("kind", "number".into()),
-                ("key", key.into()),
-                ("label", label.into()),
-                ("value", (value as f64).into()),
-                ("min", 0.0.into()),
-                ("max", 100.0.into()),
-                ("unit", "%".into()),
-            ])
-        };
-        if self.finished {
-            let mut b = vec![button("again", self.t(T::Again), true), button("choose", self.t(T::Another), true)];
-            if self.follow {
-                b.push(button("next", self.t(T::Next), true));
-            }
-            return Value::Arr(vec![buttons(b)]);
-        }
-        let key = self.shared.key.load(Ordering::Relaxed);
-        let shown = if key == 0 { "0".to_string() } else { format!("{key:+}") };
-        let system = self.t(T::SystemMic);
-        let mut mics = vec![Value::from(system)];
-        mics.extend(self.mics.iter().map(|m| m.as_str().into()));
-        let mic = &self.settings.microphone;
-        if !mic.is_empty() && !self.mics.contains(mic) {
-            mics.push(mic.as_str().into());
-        }
-        let chosen = if mic.is_empty() { system } else { mic };
-        Value::Arr(vec![
-            number("vocals", self.t(T::Vocals), self.settings.vocals),
-            buttons(vec![button("down", self.t(T::KeyDown), key > -KEYS), button("keep", &shown, key != 0), button("up", self.t(T::KeyUp), key < KEYS)]),
-            obj(vec![("kind", "choice".into()), ("key", "microphone".into()), ("label", self.t(T::Microphone).into()), ("value", chosen.into()), ("choices", Value::Arr(mics))]),
-            number("myself", self.t(T::Myself), self.settings.myself),
-            obj(vec![
-                ("kind", "file".into()),
-                ("key", "background".into()),
-                ("label", self.t(T::Background).into()),
-                ("value", self.settings.background.as_str().into()),
-                ("choose", self.t(T::ChooseFile).into()),
-                ("none", self.t(T::Cover).into()),
-                ("types", Value::Arr(["jpg", "jpeg", "png", "webp", "gif", "mp4", "mkv", "mov", "webm", "avi", "m4v"].map(Value::from).to_vec())),
-            ]),
-            buttons(vec![button("choose", self.t(T::Another), true), button("again", self.t(T::Again), self.begun), button("finish", self.t(T::Finish), self.begun)]),
-        ])
-    }
-
-    fn input(&mut self, m: &Value) {
+    /// What the user did on the screen; the answer for the player, if there is one.
+    fn input(&mut self, m: &Value) -> Option<Value> {
         let value = m.get("value");
-        let number = value.and_then(Value::as_f64).unwrap_or(0.0).clamp(0.0, 100.0) as f32;
+        let number = value.and_then(Value::as_f64).unwrap_or(0.0).clamp(0.0, 1.0);
         let words = value.and_then(Value::as_str).unwrap_or("").to_string();
+        let moving = m.get("moving").and_then(Value::as_bool).unwrap_or(false);
         let path = lock(&self.shared.song).0.clone();
         let key = self.shared.key.load(Ordering::Relaxed);
         let turn = |to: i32| {
@@ -590,8 +597,30 @@ impl Karaoke {
             self.ask("restart_sound", vec![]);
         };
         match m.str_of("key") {
+            "close" => return Some(obj(vec![("stage", false.into())])),
+            "full" => {
+                self.ask("full_screen", vec![("on", (!self.full).into())]);
+            }
+            "play" => {
+                self.ask(if self.playing { "pause" } else { "play" }, vec![]);
+            }
+            "seek" => {
+                self.seeking = Some(number).filter(|_| moving);
+                if !moving {
+                    self.ask("seek", vec![("position", (number * self.duration).into())]);
+                }
+            }
             "vocals" => {
-                self.settings.vocals = number;
+                self.settings.vocals = (number * 100.0).round() as f32;
+                self.apply();
+                if !moving {
+                    self.ask("restart_sound", vec![]);
+                    self.save();
+                }
+            }
+            // the song as it is, or without its singer; the notes and the score stay
+            "singer" => {
+                self.settings.vocals = if self.settings.vocals > 0.0 { 0.0 } else { 100.0 };
                 self.apply();
                 self.ask("restart_sound", vec![]);
                 self.save();
@@ -599,30 +628,33 @@ impl Karaoke {
             "down" => turn(key - 1),
             "up" => turn(key + 1),
             "keep" => turn(0),
-            "microphone" => {
-                self.settings.microphone = if words == self.t(T::SystemMic) { String::new() } else { words };
-                self.late = 0.0;
-                self.mic = None;
-                self.listen();
-                self.save();
+            "setup" => {
+                self.setup = !self.setup;
+                if self.setup {
+                    self.mics = mic::names();
+                }
             }
+            "setup-close" | "setup-away" => self.setup = false,
             "myself" => {
-                self.settings.myself = number;
+                self.settings.myself = (number * 100.0).round() as f32;
                 self.apply();
-                self.save();
+                if !moving {
+                    self.save();
+                }
             }
-            "background" => {
+            "background" if !words.is_empty() => {
                 self.settings.background = words;
                 self.save();
             }
-            "song" => {
-                if let Some(song) = value {
-                    self.choose(song);
-                }
+            "cover" => {
+                self.settings.background.clear();
+                self.save();
             }
+            "query" => self.query = words,
             "current" => (self.choosing, self.follow) = (false, true),
             "choose" => {
-                (self.choosing, self.resting) = (true, false);
+                (self.choosing, self.resting, self.setup) = (true, false, false);
+                self.query.clear();
                 self.ask("pause", vec![]);
             }
             "back" => {
@@ -649,8 +681,26 @@ impl Karaoke {
                     self.finished = true;
                 }
             }
-            _ => {}
+            k if k.starts_with("song:") => {
+                let song = self.found.as_ref().and_then(|f| f.list.iter().find(|e| e.key() == k)).cloned();
+                if let Some(song) = song {
+                    self.choose(&song);
+                }
+            }
+            k => {
+                let all = self.microphones();
+                // (0: the computer's own)
+                let chosen = k.strip_prefix("mic:").and_then(|n| n.parse::<usize>().ok()).map(|n| n.checked_sub(1).map_or(Some(String::new()), |n| all.get(n).cloned()));
+                if let Some(Some(name)) = chosen.filter(|n| n.as_ref().is_some_and(|n| *n != self.settings.microphone)) {
+                    self.settings.microphone = name;
+                    self.late = 0.0;
+                    self.mic = None;
+                    self.listen();
+                    self.save();
+                }
+            }
         }
+        None
     }
 
     fn apply(&self) {
@@ -734,10 +784,7 @@ impl Addon for Karaoke {
                 Some(obj(vec![("stage", true.into()), ("play", songs)]).to_string())
             }
             "stage" => Some(self.stage(&m).to_string()).filter(|s| s != "null"),
-            "input" => {
-                self.input(&m);
-                None
-            }
+            "input" => self.input(&m).map(|a| a.to_string()),
             _ => None,
         }
     }
