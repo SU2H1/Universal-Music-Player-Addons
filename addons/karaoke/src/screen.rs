@@ -181,17 +181,26 @@ impl Paint {
                 near += 1;
             }
             let target = notes.get(near).map_or(middle, |n| n.1.semitone as f64);
-            let height = y_of(target + off(p - melody.tuning, target as f32) as f64);
-            let point = (x_of(at), height);
-            if line.last().is_some_and(|l: &(f64, f64)| point.0 - l.0 > w * 0.012 || (point.1 - l.1).abs() > row * 5.0) {
+            let height = target + off(p - melody.tuning, target as f32) as f64;
+            if line.last().is_some_and(|l| at - l.0 > 0.15 || (height - l.1).abs() > 5.0) {
                 lines.push(std::mem::take(&mut line));
             }
-            // (a point for every two pixels is enough)
-            if line.last().is_none_or(|l| point.0 - l.0 >= 2.0) {
-                line.push(point);
-            }
+            line.push((at, height));
         }
         lines.push(line);
+        let lines: Vec<Vec<(f64, f64)>> = lines
+            .iter()
+            .map(|l| {
+                let mut points: Vec<(f64, f64)> = vec![];
+                for (at, height) in calm(l) {
+                    // (a point for every two pixels is enough)
+                    if points.last().is_none_or(|p| x_of(at) - p.0 >= 2.0) {
+                        points.push((x_of(at), y_of(height)));
+                    }
+                }
+                points
+            })
+            .collect();
         for l in &lines {
             self.path(l, "#38c9ff60", thick * 0.75);
         }
@@ -394,6 +403,39 @@ pub fn pages(melody: &Melody, lines: &[Line]) -> Vec<(f64, f64)> {
     out
 }
 
+/// How far to each side `calm()` looks: about one whole tremble of a voice.
+const CALM_S: f64 = 0.1;
+
+/// The sung line as it is drawn, (time, semitone): without the trembling and the small
+/// waves of a voice, but still stepping from note to note.  The score hears the line itself.
+fn calm(line: &[(f64, f64)]) -> Vec<(f64, f64)> {
+    let around = |l: &[(f64, f64)], at: f64| (l.partition_point(|p| p.0 < at - CALM_S), l.partition_point(|p| p.0 <= at + CALM_S));
+    // the middle height keeps the steps between notes sharp...
+    let mut heights = vec![];
+    let middle: Vec<(f64, f64)> = line
+        .iter()
+        .map(|p| {
+            let (a, b) = around(line, p.0);
+            heights.clear();
+            heights.extend(line[a..b].iter().map(|p| p.1));
+            let half = heights.len() / 2;
+            (p.0, *heights.select_nth_unstable_by(half, f64::total_cmp).1)
+        })
+        .collect();
+    // ... and a mean that counts the nearest most rounds what is left
+    middle
+        .iter()
+        .map(|p| {
+            let (a, b) = around(&middle, p.0);
+            let (sum, all) = middle[a..b].iter().fold((0.0, 0.0), |(sum, all), q| {
+                let weight = 1.0 - (q.0 - p.0).abs() / (CALM_S * 1.1);
+                (sum + q.1 * weight, all + weight)
+            });
+            (p.0, sum / all)
+        })
+        .collect()
+}
+
 /// The page to show at a moment: the one being sung, or the next one shortly before it.
 pub fn page(pages: &[(f64, f64)], now: f64) -> Option<(f64, f64)> {
     let i = pages.partition_point(|p| p.0 <= now);
@@ -426,6 +468,33 @@ mod tests {
         assert_eq!(at(36.0), [(3, 1), (4, 0)]);
         assert_eq!(at(44.0), [(4, 0)]);
         assert_eq!(at(50.0), []);
+    }
+
+    #[test]
+    fn the_sung_line_is_drawn_without_its_trembling() {
+        const STEP: f64 = 0.0116;
+        let tau = std::f64::consts::TAU;
+        // a second each on 60 and 64 with vibrato and a little roughness
+        let line: Vec<(f64, f64)> = (0..172)
+            .map(|i| {
+                let at = i as f64 * STEP;
+                let rough = if i % 3 == 0 { 0.15 } else { -0.05 };
+                (at, if at < 1.0 { 60.0 } else { 64.0 } + 0.6 * (at * 5.5 * tau).sin() + rough)
+            })
+            .collect();
+        let drawn = calm(&line);
+        assert_eq!(drawn.iter().map(|p| p.0).collect::<Vec<_>>(), line.iter().map(|p| p.0).collect::<Vec<_>>());
+        for (at, height) in &drawn {
+            let note = if *at < 1.0 { 60.0 } else { 64.0 };
+            // (both ends of the line and the step itself aside)
+            if (0.15..0.85).contains(at) || (1.15..1.85).contains(at) {
+                assert!((height - note).abs() < 0.2, "{height} at {at}");
+            }
+        }
+        // a short note between two others still shows
+        let short: Vec<(f64, f64)> = (0..86).map(|i| (i as f64 * STEP, if (43..60).contains(&i) { 65.0 } else { 62.0 })).collect();
+        assert!(calm(&short).iter().map(|p| p.1).fold(0.0, f64::max) > 64.5);
+        assert_eq!(calm(&[]), []);
     }
 
     #[test]
