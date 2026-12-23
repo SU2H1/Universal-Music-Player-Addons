@@ -106,16 +106,31 @@ pub fn level(x: &[f32]) -> f32 {
 #[derive(Clone, Debug, Default)]
 pub struct Line {
     pub pitch: Vec<Option<f32>>,
+    /// the pitches and, where there is none, what may be one (of a voice that hardly has any)
+    pub faint: Vec<Option<f32>>,
     pub level: Vec<f32>,
 }
 
+/// How loud `x` is at each `STEP`.
+pub fn levels(x: &[f32]) -> Vec<f32> {
+    (0..x.len() / STEP).map(|f| level(&x[(f * STEP).saturating_sub(STEP)..((f + 1) * STEP).min(x.len())])).collect()
+}
+
+/// Below this a voice is silent.
+pub fn quiet(levels: &[f32]) -> f32 {
+    let mut heard: Vec<f32> = levels.iter().copied().filter(|l| *l > -70.0).collect();
+    heard.sort_by(f32::total_cmp);
+    let loud = heard.get(heard.len() * 9 / 10).copied().unwrap_or(0.0);
+    (loud - 28.0).max(-62.0)
+}
+
 /// The line of a whole recording: of each frame's likely pitches the ones that make the
-/// smoothest way through (Viterbi).
+/// smoothest way through (Viterbi).  (`heights.rs` hears more; this needs no data.)
 pub fn track(x: &[f32], rate: u32) -> Line {
     let frames = x.len() / STEP;
     let threads = std::thread::available_parallelism().map(|n| n.get()).unwrap_or(2).saturating_sub(1).clamp(1, 6);
     let share = frames.div_ceil(threads).max(1);
-    let mut all: Vec<(Vec<Guess>, f32)> = Vec::with_capacity(frames);
+    let mut all: Vec<Vec<Guess>> = Vec::with_capacity(frames);
     std::thread::scope(|s| {
         let parts: Vec<_> = (0..frames)
             .step_by(share)
@@ -130,8 +145,7 @@ pub fn track(x: &[f32], rate: u32) -> Line {
                                 let at = start + i as isize;
                                 *v = if at >= 0 { x.get(at as usize).copied().unwrap_or(0.0) } else { 0.0 };
                             }
-                            let middle = &frame[FRAME / 2 - STEP..FRAME / 2 + STEP];
-                            (yin.guesses(&frame), level(middle))
+                            yin.guesses(&frame)
                         })
                         .collect::<Vec<_>>()
                 })
@@ -141,17 +155,14 @@ pub fn track(x: &[f32], rate: u32) -> Line {
             all.extend(p.join().unwrap_or_default());
         }
     });
-    let levels: Vec<f32> = all.iter().map(|a| a.1).collect();
-    let mut sorted: Vec<f32> = levels.iter().copied().filter(|l| *l > -70.0).collect();
-    sorted.sort_by(f32::total_cmp);
-    let loud = sorted.get(sorted.len() * 9 / 10).copied().unwrap_or(0.0);
-    let quiet = (loud - 28.0).max(-62.0);
+    let levels = levels(x);
+    let quiet = quiet(&levels);
     // the states of a frame: silent (0), then its guesses
     const SWITCH: f32 = 0.35;
     let mut cost: Vec<f32> = vec![0.0];
     let mut from: Vec<Vec<u8>> = Vec::with_capacity(all.len());
-    for (f, (guesses, level)) in all.iter().enumerate() {
-        let before: &[Guess] = if f > 0 { &all[f - 1].0 } else { &[] };
+    for (f, (guesses, level)) in all.iter().zip(&levels).enumerate() {
+        let before: &[Guess] = if f > 0 { &all[f - 1] } else { &[] };
         let silent = if *level < quiet { 0.0 } else { 0.28 };
         let voiced = if *level < quiet { 1.0 } else { 0.0 };
         let (mut now, mut back) = (Vec::with_capacity(guesses.len() + 1), Vec::with_capacity(guesses.len() + 1));
@@ -187,11 +198,11 @@ pub fn track(x: &[f32], rate: u32) -> Line {
     let mut pitch = vec![None; all.len()];
     for f in (0..all.len()).rev() {
         if state > 0 {
-            pitch[f] = Some(all[f].0[state - 1].semitone);
+            pitch[f] = Some(all[f][state - 1].semitone);
         }
         state = from[f][state] as usize;
     }
-    Line { pitch, level: levels }
+    Line { faint: pitch.clone(), pitch, level: levels }
 }
 
 /// The microphone's line, a frame at a time.

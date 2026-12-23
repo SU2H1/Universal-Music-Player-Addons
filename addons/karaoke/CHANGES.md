@@ -1,5 +1,11 @@
 # Karaoke
 
+## 1.4.1
+
+Bars no longer go missing where several voices sing. In a chorus, with a doubled voice, or with a guitar left in the singer's part, the add-on found no single pitch, so whole lines had next to no bars to sing. It now reads the pitch with a small network made for singing (SwiftF0). In 28 songs in four languages, 245 of 1,222 sung lines had next to no bars; now it is 25. The bars are as accurate as before, and guitars get no more of them. A line that would still have next to none is looked at again with less doubt; in such lines about one bar in five is off, so a hoarse or shouted line can show a wrong note.
+
+It needs Universal Music Player 2.47.0 or later.
+
 ## 1.4.0
 
 **Skip instrumental** jumps over the parts without lyrics. It appears above the bar at the bottom while nobody sings: in the song's beginning and in a solo it goes to four seconds before the next line, so there is time to read it, and after the last line it goes to the score. The score stays the same, since there is nothing to sing in these parts. In a song without synced lyrics it goes by the notes to sing. It is not shown where it would save less than three seconds.
