@@ -1,5 +1,9 @@
 # Karaoke
 
+## 1.0.1
+
+The line of your own voice on the pitch bar is drawn calmly: the trembling and the small waves of a voice no longer show in it, and it still steps from note to note. The score, vibrato and the other techniques are heard as before.
+
 ## 1.0.0
 
 The first version. Right-click a song and choose **Add-ons ▸ Sing (karaoke)**: the singer is taken out of the song, its synced lyrics fill with colour with the readings of the kanji above them, the notes to sing scroll by with your own voice over them, and at the end your singing gets a score out of 100. Scoops (しゃくり), kobushi (こぶし), falls (フォール) and vibrato (ビブラート) are counted. The key, the original singer's volume, the microphone and the background (the song's cover, a picture or a video) can be chosen.
