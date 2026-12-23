@@ -238,7 +238,7 @@ impl Heights {
         let moments = x.len() / HOP;
         let threads = std::thread::available_parallelism().map(|n| n.get()).unwrap_or(2).saturating_sub(1).clamp(1, 6);
         let mut out: Track = vec![(0.0, 0.0); moments];
-        let pieces: std::sync::Mutex<Vec<(usize, &mut [(f32, f32)])>> = std::sync::Mutex::new(out.chunks_mut(PIECE).enumerate().collect());
+        let pieces = std::sync::Mutex::new(out.chunks_mut(PIECE).enumerate().collect::<Vec<_>>());
         std::thread::scope(|s| {
             for _ in 0..threads {
                 s.spawn(|| loop {
