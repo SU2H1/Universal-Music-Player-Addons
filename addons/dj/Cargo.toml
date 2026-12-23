@@ -1,0 +1,21 @@
+[package]
+name = "ump-addon-dj"
+description = "DJ transition, an add-on for Universal Music Player: go over from the song playing to another at the seconds you choose."
+# the add-on's own version, which Browse add-ons compares: raise it with every change of the add-on
+version = "1.0.0"
+license.workspace = true
+repository.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish = false
+
+[package.metadata.addon]
+player = "2.42.0"   # the first version with windows and transitions for add-ons
+
+[lib]
+name = "ump_dj_transition"
+crate-type = ["cdylib"]
+path = "src/lib.rs"
+
+[dependencies]
+ump-addon = { workspace = true }
