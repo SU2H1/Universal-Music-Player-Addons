@@ -98,15 +98,23 @@ pub struct Song {
 /// The notes to sing and the lyrics' lines, from the voice's `line`: only what the singer
 /// sings, not the instruments the voice still holds (`odds` of `singer.rs`).
 fn sung(line: &pitch::Line, flux: &[f32], odds: &[f32], lyrics: &str, length: f64) -> (Melody, Vec<Line>) {
-    let read = |more: &dyn Fn(f64) -> f32, allowed: &dyn Fn(f64) -> bool| {
-        let sings = singer::sings(odds, more);
+    let read = |usual: f32, more: &dyn Fn(f64) -> f32, allowed: &dyn Fn(f64) -> bool| {
+        let sings = singer::sings(odds, |at| usual + more(at));
         let pitch = line.pitch.iter().zip(sings).map(|(p, s)| p.filter(|_| s)).collect();
         melody::read(&pitch::Line { pitch, level: line.level.clone() }, flux, separate::VOICE_RATE, allowed)
     };
     // the words first: they say where the singer is to be heard, and only what is sung in a
     // line is a note to sing (not the choirs and shouts between the lines)
-    let all = read(&|_| 0.0, &|_| true);
-    let lines = words::lines(lyrics, dictionary(), &all, length);
+    let mut all = read(0.0, &|_| 0.0, &|_| true);
+    let mut lines = words::lines(lyrics, dictionary(), &all, length);
+    // a voice that does not sound like most (a synthetic one, a whisper) is known by where the
+    // lines begin; without lyrics, by there being next to nothing else
+    let begins: Vec<f64> = lines.iter().map(|l| l.start).collect();
+    let unlike = singer::unlike(odds, &begins);
+    if unlike > 0.0 {
+        all = read(unlike, &|_| 0.0, &|_| true);
+        lines = words::lines(lyrics, dictionary(), &all, length);
+    }
     if lines.is_empty() {
         return (all, lines);
     }
@@ -114,7 +122,7 @@ fn sung(line: &pitch::Line, flux: &[f32], odds: &[f32], lyrics: &str, length: f6
         let i = lines.partition_point(|l| l.start - 0.15 <= at);
         i > 0 && at < lines[i - 1].end + 0.3
     };
-    let melody = read(&|at| if within(at) { singer::IN_A_LINE } else { 0.0 }, &within);
+    let melody = read(unlike, &|at| if within(at) { singer::IN_A_LINE } else { 0.0 }, &within);
     (melody, lines)
 }
 

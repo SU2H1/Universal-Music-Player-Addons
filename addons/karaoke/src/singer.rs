@@ -153,6 +153,32 @@ fn weigh(clues: Clues) -> f32 {
     (clues.iter().zip(WEIGHTS).map(|(c, w)| c * w).sum::<f32>() + OTHERWISE).clamp(-MOST, MOST)
 }
 
+/// What the odds of this song's voice lack against those of most singers: `begins` are the
+/// seconds at which the lyrics' lines begin, where the singer must be heard (empty without
+/// lyrics: then only a song with next to no singing lacks anything).
+pub fn unlike(odds: &[f32], begins: &[f64]) -> f32 {
+    // (most singers' odds at the beginnings of their lines are above this half of the time)
+    const USUAL: f32 = 2.6;
+    let step = seconds(1, VOICE_RATE);
+    let heard = |o: &&f32| **o != 0.0;
+    let mut here: Vec<f32> = if begins.is_empty() {
+        let all: Vec<f32> = odds.iter().filter(heard).copied().collect();
+        let sung = sings(odds, |_| 0.0).iter().zip(odds).filter(|(s, o)| **s && heard(o)).count();
+        if sung * 7 > all.len() {
+            return 0.0;
+        }
+        all
+    } else {
+        let ends = begins.iter().skip(1).copied().chain([f64::MAX]);
+        begins.iter().zip(ends).flat_map(|(a, z)| odds.iter().take(((a + 2.0).min(z) / step) as usize).skip((a / step) as usize).filter(heard).copied()).collect()
+    };
+    if here.is_empty() {
+        return 0.0;
+    }
+    let half = here.len() / 2;
+    (USUAL - *here.select_nth_unstable_by(half, f32::total_cmp).1).max(0.0)
+}
+
 /// The stretches that are sung, for each frame: `odds()` with `more` added at each second
 /// (what the lyrics say), without changing its mind for a single moment (Viterbi).
 pub fn sings(odds: &[f32], more: impl Fn(f64) -> f32) -> Vec<bool> {
@@ -216,6 +242,25 @@ mod tests {
         assert!(sings(&[-1.0; 400], |_| IN_A_LINE).iter().all(|s| *s));
         // nothing known (no network): everything counts, as before
         assert!(sings(&[0.0; 400], |_| 0.0).iter().all(|s| *s));
+    }
+
+    #[test]
+    fn an_unusual_voice_is_known_by_the_lyrics() {
+        // a synthetic voice (-3) sings two lines, a guitar (-6) plays between them
+        let mut odds = vec![0.0f32; frames(20.0)];
+        odds[frames(2.0)..frames(6.0)].fill(-3.0);
+        odds[frames(7.0)..frames(12.0)].fill(-6.0);
+        odds[frames(13.0)..frames(17.0)].fill(-3.0);
+        let more = unlike(&odds, &[2.0, 13.0]);
+        assert!((more - 5.6).abs() < 0.01, "{more}");
+        let s = sings(&odds, |_| more);
+        assert!(s[frames(3.0)] && !s[frames(9.0)] && s[frames(15.0)]);
+        // without lyrics it is all there is to sing
+        assert!(sings(&odds, |_| unlike(&odds, &[]))[frames(3.0)]);
+        // a usual voice changes nothing, with lyrics or without, and neither does no network
+        odds.iter_mut().filter(|o| **o == -3.0).for_each(|o| *o = 4.0);
+        assert_eq!([unlike(&odds, &[2.0, 13.0]), unlike(&odds, &[])], [0.0, 0.0]);
+        assert_eq!(unlike(&[0.0; 900], &[1.0]), 0.0);
     }
 
     #[test]
