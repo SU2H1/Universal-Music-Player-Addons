@@ -35,6 +35,8 @@ jobs:
           cat plan.txt
           cat plan.txt >> "$GITHUB_OUTPUT"
 
+  # The Mac files are for Apple Silicon, built on an Intel Mac: GitHub often has no Apple Silicon
+  # one free and then cancels the job.  The tests run there on Intel (build-linux tests on arm64).
   build:
     name: Build ${{ matrix.platform }}
     needs: plan
@@ -46,7 +48,8 @@ jobs:
           - platform: windows-x64
             runner: windows-latest
           - platform: macos-arm64
-            runner: macos-latest
+            runner: macos-15-intel
+            target: aarch64-apple-darwin
     runs-on: ${{ matrix.runner }}
     env:
       MACOSX_DEPLOYMENT_TARGET: "12.0"
@@ -59,7 +62,13 @@ jobs:
       - run: python tools/addon.py prepare
       - run: cargo test --release --locked
       - run: cargo build --release --locked
-      - run: python tools/addon.py collect --platform ${{ matrix.platform }}
+      - if: "!matrix.target"
+        run: python tools/addon.py collect --platform ${{ matrix.platform }}
+      - if: matrix.target
+        run: |
+          rustup target add ${{ matrix.target }}
+          cargo build --release --locked --target ${{ matrix.target }}
+          python tools/addon.py collect --platform ${{ matrix.platform }} --target target/${{ matrix.target }}/release --loadable target/release
       - uses: actions/upload-artifact@v5
         with:
           name: addons-${{ matrix.platform }}
