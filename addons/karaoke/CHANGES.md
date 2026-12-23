@@ -1,5 +1,13 @@
 # Karaoke
 
+## 1.2.0
+
+Karaoke has a screen of its own that fills the window, with its own look and buttons: choosing the song (with covers and a search field), singing, and the score. **Back to the player** at the top right, or Esc, closes it, and **Choose a song** brings the list back at any time.
+
+**Original singer** leaves the song as it is, with its singer; the notes, the lyrics and your score work as before. The slider beside it still sets how much of the singer stays when it is off. The microphone, how loud you hear yourself and the background are under **Mic and background**. With the original singer on, headphones matter even more, or the microphone hears the song's singer and scores that.
+
+It needs Universal Music Player 2.47.0 or later.
+
 ## 1.1.0
 
 Karaoke opens by itself, without a song playing: click **Karaoke** in the player's sidebar or on its Library page and choose the song on the karaoke screen, from the list of your songs with its search box. **Choose a song** in the bar below takes you back to the list at any time, also from the score, and **Back** goes on where you were. A song's menu still has **Add-ons ▸ Sing (karaoke)**, which sings several chosen songs one after the other. It needs Universal Music Player 2.46.0 or later.
