@@ -554,7 +554,7 @@ impl Karaoke {
             }
             if self.setup {
                 let microphones = self.microphones();
-                p.setup(&Setup { microphones: &microphones, microphone: &self.settings.microphone, myself: self.settings.myself, background: &self.settings.background });
+                p.setup(&Setup { microphones: &microphones, microphone: &self.settings.microphone, myself: self.settings.myself, mute: self.mic.as_ref().is_some_and(|m| m.mute()), background: &self.settings.background });
             }
         }
         self.show(p, if self.finished { 0.5 } else { 0.3 }, true, vec![])

@@ -36,6 +36,7 @@ pub enum T {
     KeyKeep,
     Setup,
     Close,
+    MyselfNot,
     MyselfHint,
     BackgroundTip,
     Again,
@@ -112,6 +113,10 @@ pub fn text(ja: bool, t: T) -> &'static str {
         T::Setup => ("Mic and background", "マイク・背景"),
         T::Close => ("Close", "閉じる"),
         T::MyselfHint => ("How loud you hear yourself. Use headphones, or it may howl.", "自分の声が聞こえる音量です。ハウリングを防ぐためヘッドホンで使ってください。"),
+        T::MyselfNot => (
+            "Your voice cannot come out here: the player's exclusive mode or another program has the output.",
+            "自分の声を出せません。プレーヤーの排他モードか、ほかのアプリが出力を占有しています。",
+        ),
         T::BackgroundTip => ("Pictures and videos", "画像と動画"),
         T::Again => ("Sing again", "もう一度歌う"),
         T::Next => ("Next song", "次の曲"),

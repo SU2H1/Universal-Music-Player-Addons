@@ -144,6 +144,8 @@ pub struct Setup<'a> {
     /// the one chosen (empty: the computer's own)
     pub microphone: &'a str,
     pub myself: f32,
+    /// one's own voice cannot come out of the speakers
+    pub mute: bool,
     pub background: &'a str,
 }
 
@@ -518,7 +520,8 @@ impl Paint {
         self.slider("myself", (left + 200.0 * u, y, room - 270.0 * u, 6.0 * u), b.myself as f64 / 100.0, GOOD, T::Myself);
         self.text(left + room, y, 16.0 * u, "right", WHITE, &format!("{:.0}%", b.myself));
         y += 30.0 * u;
-        self.text_in(left, y, room, 14.0 * u, "left", SOFT, self.t(T::MyselfHint));
+        let (color, hint) = if b.mute { (GOOD, T::MyselfNot) } else { (SOFT, T::MyselfHint) };
+        self.text_in(left, y, room, 14.0 * u, "left", color, self.t(hint));
         y += 48.0 * u;
         self.text(left, y, 20.0 * u, "left", WHITE, self.t(T::Background));
         let name = match b.background {
@@ -583,7 +586,7 @@ mod tests {
                 p.steering(&Steering { playing: true, at: 3.0, duration: 200.0, seeking: None, key: -2, keys: 6, vocals: 100.0, natural: true });
                 p.skipping();
                 p.after(true);
-                p.setup(&Setup { microphones: &mics, microphone: "Microphone 3", myself: 20.0, background: "/v/sea.mp4" });
+                p.setup(&Setup { microphones: &mics, microphone: "Microphone 3", myself: 20.0, mute: ja, background: "/v/sea.mp4" });
                 let mut keys = vec![];
                 for v in &p.shapes {
                     if !matches!(v.str_of("kind"), "button" | "slider" | "field" | "scroll") {
