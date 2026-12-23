@@ -5,6 +5,7 @@
 //! * `ear`, `singer`: whether it is the singer who is heard in it, or a guitar;
 //! * `pitch`, `melody`: the notes to sing, read from that voice; `readings`, `words`: the lyrics
 //!   with furigana and a time for each piece;
+//!   (`align`: wrong times in the lyrics put right);
 //! * `sound`: what is heard; `mic`, `score`: what is sung, and how well;
 //! * `screen`, `look`, `text`: what is shown (Karaoke is the whole screen: the player draws no
 //!   bar and no list of its own); this file ties them to the player (`Karaoke`).
@@ -12,6 +13,7 @@
 //! A song is prepared in a thread of its own when the screen opens with it (about six
 //! seconds for each minute of music on four cores; the music waits); nothing is kept on the disk.
 
+pub mod align;
 pub mod ear;
 pub mod look;
 pub mod melody;
@@ -100,29 +102,32 @@ pub struct Song {
 fn sung(line: &pitch::Line, flux: &[f32], odds: &[f32], lyrics: &str, length: f64) -> (Melody, Vec<Line>) {
     let read = |usual: f32, more: &dyn Fn(f64) -> f32, allowed: &dyn Fn(f64) -> bool| {
         let sings = singer::sings(odds, |at| usual + more(at));
-        let pitch = line.pitch.iter().zip(sings).map(|(p, s)| p.filter(|_| s)).collect();
-        melody::read(&pitch::Line { pitch, level: line.level.clone() }, flux, separate::VOICE_RATE, allowed)
+        let pitch = line.pitch.iter().zip(&sings).map(|(p, s)| p.filter(|_| *s)).collect();
+        (melody::read(&pitch::Line { pitch, level: line.level.clone() }, flux, separate::VOICE_RATE, allowed), sings)
+    };
+    let lines_of = |(all, sings): &(Melody, Vec<bool>)| {
+        words::lines(lyrics, dictionary(), all, &singer::heard(line, sings), length)
     };
     // the words first: they say where the singer is to be heard, and only what is sung in a
     // line is a note to sing (not the choirs and shouts between the lines)
     let mut all = read(0.0, &|_| 0.0, &|_| true);
-    let mut lines = words::lines(lyrics, dictionary(), &all, length);
+    let mut lines = lines_of(&all);
     // a voice that does not sound like most (a synthetic one, a whisper) is known by where the
     // lines begin; without lyrics, by there being next to nothing else
     let begins: Vec<f64> = lines.iter().map(|l| l.start).collect();
     let unlike = singer::unlike(odds, &begins);
     if unlike > 0.0 {
         all = read(unlike, &|_| 0.0, &|_| true);
-        lines = words::lines(lyrics, dictionary(), &all, length);
+        lines = lines_of(&all);
     }
     if lines.is_empty() {
-        return (all, lines);
+        return (all.0, lines);
     }
     let within = |at: f64| {
         let i = lines.partition_point(|l| l.start - 0.15 <= at);
         i > 0 && at < lines[i - 1].end + 0.3
     };
-    let melody = read(unlike, &|at| if within(at) { singer::IN_A_LINE } else { 0.0 }, &within);
+    let melody = read(unlike, &|at| if within(at) { singer::IN_A_LINE } else { 0.0 }, &within).0;
     (melody, lines)
 }
 

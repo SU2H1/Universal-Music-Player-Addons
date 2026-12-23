@@ -3,7 +3,9 @@
 //! times in the file (`<01:02.34>`) are used where there are any; otherwise a line's pieces
 //! are laid over the time its voice is heard, at the beginnings of sounds near where each
 //! piece should be.  That is an estimate, not a recording of when each word is sung.
+//! Lines whose times are wrong in the file are put right first (`align.rs`).
 
+use crate::align::{self, Timed};
 use crate::melody::Melody;
 use crate::readings::{is_kana, is_kanji, plain, Dictionary, Run};
 
@@ -259,10 +261,11 @@ impl Voice<'_> {
     }
 }
 
-/// The lyrics' lines with their times: `melody` is the voice they are sung with.
-pub fn lines(lrc: &str, dictionary: Option<&Dictionary>, melody: &Melody, length: f64) -> Vec<Line> {
+/// The lyrics' lines with their times: `melody` is the voice they are sung with, `heard`
+/// whether the singer is heard at all, for each of its steps.
+pub fn lines(lrc: &str, dictionary: Option<&Dictionary>, melody: &Melody, heard: &[bool], length: f64) -> Vec<Line> {
     let voice = Voice(melody);
-    let file = stamped(lrc);
+    let mut file = stamped(lrc);
     // Japanese readings only where the song is in Japanese: kana in its lyrics
     let japanese = file.iter().flat_map(|l| &l.parts).any(|p| p.1.chars().any(is_kana));
     let dictionary = dictionary.filter(|_| japanese);
@@ -278,6 +281,30 @@ pub fn lines(lrc: &str, dictionary: Option<&Dictionary>, melody: &Melody, length
         }
         out
     };
+    // what the file has wrong: lines nobody sings, and lines that are early or late
+    let sung = |l: &Stamped| l.parts.iter().any(|p| p.1.chars().any(char::is_alphanumeric));
+    let timed = |l: &Stamped| {
+        let letters = l.parts.iter().flat_map(|p| p.1.chars()).filter(|c| c.is_alphanumeric()).map(|c| 1 + (c > '\u{2E80}') as usize).sum();
+        let beats = l.parts.iter().flat_map(|p| cut(&p.1)).map(|b| b.weight).sum::<f64>();
+        Timed { at: l.at, letters, beats: beats.max(1.0) }
+    };
+    let mut right = align::right(&file.iter().filter(|l| sung(l)).map(timed).collect::<Vec<_>>(), heard, melody.step).into_iter();
+    let (mut shift, mut last, mut squeezed) = (Some(0.0), 0.0f64, false);
+    file.retain_mut(|l| {
+        // (an empty line is the end of the one before it, and moves with it; after a squeezed
+        // run it says nothing, and the voice alone says where a line ends)
+        if sung(l) {
+            shift = right.next().flatten();
+            squeezed |= shift.is_none();
+        } else if squeezed {
+            return false;
+        }
+        let Some(by) = shift else { return false };
+        let at = (l.at + by).max(last);
+        l.parts.iter_mut().for_each(|p| p.0 += at - l.at);
+        (l.at, last) = (at, at);
+        true
+    });
     struct Draft {
         start: f64,
         limit: f64,
@@ -375,7 +402,7 @@ mod tests {
     fn pieces_begin_where_sounds_begin() {
         // "さくら": the second beat is long; the line's time in the file is a little early
         let m = voice(&[1.1, 1.4, 2.2], 2.6, 6.0);
-        let l = lines("[00:01.00]さくら\n[00:05.00]", None, &m, 6.0);
+        let l = lines("[00:01.00]さくら\n[00:05.00]", None, &m, &[], 6.0);
         assert_eq!(l.len(), 1);
         let p: Vec<_> = l[0].pieces.iter().map(|p| (p.text.as_str(), (p.start * 10.0).round() / 10.0)).collect();
         assert_eq!(p, [("さ", 1.1), ("く", 1.4), ("ら", 2.2)]);
@@ -385,7 +412,7 @@ mod tests {
     #[test]
     fn word_times_of_the_file_are_kept() {
         let m = voice(&[1.0], 3.0, 6.0);
-        let l = lines("[00:01.00]<00:01.00>Hello <00:02.00>there<00:02.50>", None, &m, 6.0);
+        let l = lines("[00:01.00]<00:01.00>Hello <00:02.00>there<00:02.50>", None, &m, &[], 6.0);
         let p: Vec<_> = l[0].pieces.iter().map(|p| (p.text.as_str(), p.start, p.end)).collect();
         assert_eq!(p, [("Hello ", 1.0, 2.0), ("there", 2.0, 2.5)]);
     }
@@ -395,13 +422,13 @@ mod tests {
     fn a_japanese_line_has_readings_and_keeps_its_text() {
         let d = Dictionary::read(crate::READINGS).expect("the readings");
         let m = voice(&[1.0], 5.0, 8.0);
-        let l = lines("[00:01.00]「きっと、桜」 が咲く Baby!", Some(&d), &m, 8.0);
+        let l = lines("[00:01.00]「きっと、桜」 が咲く Baby!", Some(&d), &m, &[], 8.0);
         let text: String = l[0].pieces.iter().map(|p| p.text.as_str()).collect();
         assert_eq!(text, "「きっと、桜」 が咲く Baby!");
         assert!(l[0].pieces.iter().any(|p| p.text == "桜" && p.ruby == "さくら"), "{:?}", l[0].pieces);
         assert!(l[0].pieces.windows(2).all(|w| w[0].end <= w[1].start + 1e-9 && w[0].start <= w[0].end));
         // Chinese lyrics get no Japanese readings
-        let l = lines("[00:01.00]我的天空", Some(&d), &m, 8.0);
+        let l = lines("[00:01.00]我的天空", Some(&d), &m, &[], 8.0);
         assert!(l[0].pieces.iter().all(|p| p.ruby.is_empty()));
     }
 }

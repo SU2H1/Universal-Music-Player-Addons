@@ -200,6 +200,18 @@ pub fn sings(odds: &[f32], more: impl Fn(f64) -> f32) -> Vec<bool> {
     out
 }
 
+/// Whether the singer is heard at each frame: the notes, and the consonants between them
+/// (what is loud enough while they sing).
+pub fn heard(line: &Line, sings: &[bool]) -> Vec<bool> {
+    let mut notes: Vec<f32> = (0..sings.len()).filter(|f| sings[*f] && line.pitch[*f].is_some()).map(|f| line.level[f]).collect();
+    if notes.is_empty() {
+        return vec![false; sings.len()];
+    }
+    let loud = notes.len() * 9 / 10;
+    let least = *notes.select_nth_unstable_by(loud, f32::total_cmp).1 - 22.0;
+    (0..sings.len()).map(|f| sings[f] && (line.pitch[f].is_some() || line.level[f] > least)).collect()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

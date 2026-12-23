@@ -6,6 +6,8 @@ The notes to sing are the singer's. Guitar solos and other instruments that soun
 
 A note you sing right in part now counts whole: its bar lights up in full at once, and it is worth the whole note in the score. Sliding past a note's height is not enough.
 
+Lyrics whose times are wrong are put right for singing, without changing the .lrc file. Lines that come too early or too late move to where the singer begins, up to 20 seconds, also when only a part of the song is off; in 28 songs with measured times, files shifted by up to 7 seconds were put right in 26, and right files stayed as they were. A verse that the file repeats by mistake, squeezed into a few seconds, is left out, and the lines after it go to where they are sung. Where the singer is heard almost without a pause, the times stay as the file has them.
+
 It also carries YAMNet, a small network by Google that names sounds (Apache License 2.0, in `NOTICES.txt`); it runs on your computer. It needs Universal Music Player 2.47.0 or later.
 
 ## 1.2.0
