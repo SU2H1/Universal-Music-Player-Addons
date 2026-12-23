@@ -3,6 +3,38 @@
   "version": 1,
   "addons": [
     {
+      "id": "ump.dj-transition",
+      "name": "DJ transition",
+      "version": "1.0.0",
+      "author": "Universal Music Player",
+      "description": "Go over to another song like on a DJ's decks: choose the song, the second at which the song playing is left, the second at which the next one comes in, and how long they blend.",
+      "homepage": "https://github.com/SU2H1/Universal-Music-Player-Addons",
+      "api": 1,
+      "player": "2.42.0",
+      "files": {
+        "windows-x64": {
+          "url": "https://github.com/SU2H1/Universal-Music-Player-Addons/releases/download/dj-v1.0.0/dj-1.0.0-windows-x64.dll",
+          "sha256": "028d2ccd44c2267d7fe7ccdc7d411fb7677b2d4b649ebdf6d6d7ec5957c0a7f3",
+          "size": 311808
+        },
+        "macos-arm64": {
+          "url": "https://github.com/SU2H1/Universal-Music-Player-Addons/releases/download/dj-v1.0.0/dj-1.0.0-macos-arm64.dylib",
+          "sha256": "9f9949383fbf9285bdd810419b91c15621516662d1dfecf7e19f46cbcfdabc8d",
+          "size": 384544
+        },
+        "linux-x64": {
+          "url": "https://github.com/SU2H1/Universal-Music-Player-Addons/releases/download/dj-v1.0.0/dj-1.0.0-linux-x64.so",
+          "sha256": "be7ffcdb2784bfc5d7c18e157474f0ea41b97bc69428a9fc33aedd612a626a4d",
+          "size": 387712
+        },
+        "linux-arm64": {
+          "url": "https://github.com/SU2H1/Universal-Music-Player-Addons/releases/download/dj-v1.0.0/dj-1.0.0-linux-arm64.so",
+          "sha256": "027187c73be15d3495ffc70289bcd87c7ae0468e5431500a2b6a57b891a5f708",
+          "size": 398600
+        }
+      }
+    },
+    {
       "id": "ump.vinyl-player",
       "name": "Vinyl player",
       "version": "1.0.0",
