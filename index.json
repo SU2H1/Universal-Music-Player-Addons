@@ -1,5 +1,38 @@
 {
   "format": "universal-music-player-addons",
   "version": 1,
-  "addons": []
+  "addons": [
+    {
+      "id": "ump.vinyl-player",
+      "name": "Vinyl player",
+      "version": "1.0.0",
+      "author": "Universal Music Player",
+      "description": "Click an album: its record slides out of the jacket, moves onto a turntable and plays.",
+      "homepage": "https://github.com/SU2H1/Universal-Music-Player-Addons",
+      "api": 1,
+      "player": "2.41.0",
+      "files": {
+        "windows-x64": {
+          "url": "https://github.com/SU2H1/Universal-Music-Player-Addons/releases/download/vinyl-v1.0.0/vinyl-1.0.0-windows-x64.dll",
+          "sha256": "9f374063141035f5a19af4de4eb30c13cc50987244ab1bb4688db484c342cb50",
+          "size": 306688
+        },
+        "macos-arm64": {
+          "url": "https://github.com/SU2H1/Universal-Music-Player-Addons/releases/download/vinyl-v1.0.0/vinyl-1.0.0-macos-arm64.dylib",
+          "sha256": "ad3c1f38d232068312e22324b791a85d4c1d9bdfe74548636ac77c85a7c7ed36",
+          "size": 368000
+        },
+        "linux-x64": {
+          "url": "https://github.com/SU2H1/Universal-Music-Player-Addons/releases/download/vinyl-v1.0.0/vinyl-1.0.0-linux-x64.so",
+          "sha256": "c67fe55f1a18e04bccd4d68dcb4a2357db43121ef3f5fff42d9d19dcac786b96",
+          "size": 383584
+        },
+        "linux-arm64": {
+          "url": "https://github.com/SU2H1/Universal-Music-Player-Addons/releases/download/vinyl-v1.0.0/vinyl-1.0.0-linux-arm64.so",
+          "sha256": "590bfbe9fc502b53bc41c704dcbe64ccbf9c18742b6bfc5c380c83c9ce8dac07",
+          "size": 398600
+        }
+      }
+    }
+  ]
 }
