@@ -184,8 +184,9 @@ impl Voice<'_> {
         self.0.active[self.frame(from).min(self.frame(to))..self.frame(to)].iter().filter(|a| **a).count() as f64 * self.0.step
     }
 
-    /// Lays the beats over a stretch of the voice: the ends of all but the last.
-    fn lay(&self, beats: &[Beat], from: f64, to: f64) -> Vec<f64> {
+    /// Lays the beats over a stretch of the voice: the ends of all but the last.  `pace`: how
+    /// long a beat usually is in this song.
+    fn lay(&self, beats: &[Beat], from: f64, to: f64, pace: f64) -> Vec<f64> {
         let all: f64 = beats.iter().map(|b| b.weight).sum();
         let even = |beats: &[Beat]| {
             let mut sum = 0.0;
@@ -207,7 +208,11 @@ impl Voice<'_> {
             time[f - a + 1] = time[f - a] + if self.0.active[f] { 1.0 } else { 0.08 };
         }
         let n = time.len();
-        let beat = time[n - 1] / all;
+        // (a line that is longer than usual mostly holds its last sound: spread evenly, all the
+        // words before it would come late)
+        let mean = time[n - 1] / all;
+        let usual = pace / self.0.step;
+        let beat = if mean > usual { (mean * usual).sqrt() } else { mean };
         // the cheapest boundaries: each piece about as long as its beats, each at a beginning
         let mut cost = vec![f64::MAX; n];
         cost[0] = 0.0;
@@ -233,8 +238,9 @@ impl Voice<'_> {
                         continue;
                     }
                     let off = (long / want).max(0.05).ln();
+                    let weight = if last && off > 0.0 { 0.02 } else { 0.4 };
                     let gain = if last { 0.0 } else { self.0.onset.get(a + j).copied().unwrap_or(0.0) as f64 };
-                    let v = c + off * off * 1.1 * p.weight.sqrt() - gain * 0.8;
+                    let v = c + off * off * weight * p.weight.sqrt() - gain * 1.4;
                     if v < now[j] {
                         (now[j], back[j]) = (v, i as u32);
                     }
@@ -333,10 +339,12 @@ pub fn lines(lrc: &str, dictionary: Option<&Dictionary>, melody: &Melody, heard:
             }
         }
     }
-    // how long a beat usually is here: a line is not longer than its words need
+    // how long a beat usually is here (most lines hold their last sound, so `usual` is a little
+    // less than the middle): a line is not longer than its words need
     let mut paces: Vec<f64> = drafts.iter().map(|d| voice.heard(d.start, d.limit) / d.weight).filter(|p| *p > 0.03).collect();
     paces.sort_by(f64::total_cmp);
-    let pace = paces.get(paces.len() / 2).copied().unwrap_or(0.25);
+    let of = |share: f64| paces.get((paces.len() as f64 * share) as usize).copied().unwrap_or(0.25);
+    let (pace, usual) = (of(0.5), of(0.35));
     drafts
         .into_iter()
         .map(|d| {
@@ -350,7 +358,7 @@ pub fn lines(lrc: &str, dictionary: Option<&Dictionary>, melody: &Melody, heard:
             for (i, (at, beats)) in d.parts.iter().enumerate() {
                 let from = if d.parts.len() == 1 { d.start } else { *at };
                 let to = d.parts.get(i + 1).map_or(end.max(from + 0.15), |p| p.0.max(from));
-                let ends = voice.lay(beats, from, to);
+                let ends = voice.lay(beats, from, to, usual);
                 let mut start = from;
                 for (k, b) in beats.iter().enumerate() {
                     let e = ends.get(k).copied().unwrap_or(to);

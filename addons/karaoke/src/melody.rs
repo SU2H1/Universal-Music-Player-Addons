@@ -32,6 +32,14 @@ pub struct Melody {
     pub step: f64,
 }
 
+impl Melody {
+    /// How high the song's singer is at a moment, in Hz (None: between the notes).
+    pub fn height(&self, at: f64) -> Option<f32> {
+        let n = &self.notes[self.notes.partition_point(|n| n.end <= at)..];
+        n.first().filter(|n| n.start <= at).map(|n| 440.0 * 2f32.powf((n.semitone as f32 + self.tuning - 69.0) / 12.0))
+    }
+}
+
 const LOW: i32 = 36;
 const HIGH: i32 = 90;
 /// The shortest note (seconds).

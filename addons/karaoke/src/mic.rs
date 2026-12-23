@@ -140,18 +140,84 @@ where
 /// The voice on its way to the speakers.
 struct Echo {
     waiting: Mutex<VecDeque<f32>>,
-    volume: Arc<AtomicU32>,
+    /// how loud (f32 bits, 0: not at all)
+    volume: AtomicU32,
+    /// the speakers are open for it
+    open: AtomicBool,
+    /// they are gone since
+    broke: AtomicBool,
+    /// they did not open when tried last
+    failed: AtomicBool,
+}
+
+impl Echo {
+    fn wanted(&self) -> bool {
+        f32::from_bits(self.volume.load(Ordering::Relaxed)) > 0.0
+    }
+
+    /// What the microphone heard: kept only while it can be played.
+    fn put(&self, x: &[f32]) {
+        if self.open.load(Ordering::Relaxed) {
+            if let Ok(mut w) = self.waiting.lock() {
+                w.extend(x);
+            }
+        }
+    }
+
+    /// Opens the speakers when they are wanted and closes them again, until told to stop.  It
+    /// has a thread of its own: speakers that another program has for itself (or the player, in
+    /// exclusive mode) may take long to say no, and the microphone must not wait for them.
+    fn run<S>(&self, stop: &AtomicBool, mut speak: impl FnMut() -> Option<S>) {
+        let mut speakers: Option<S> = None;
+        let mut again: Option<Instant> = None;
+        while !stop.load(Ordering::Relaxed) {
+            if !self.wanted() || self.broke.swap(false, Ordering::Relaxed) {
+                self.open.store(false, Ordering::Relaxed);
+                self.failed.store(false, Ordering::Relaxed);
+                (speakers, again) = (None, None);
+            }
+            if self.wanted() && speakers.is_none() && again.is_none_or(|t| Instant::now() >= t) {
+                if let Ok(mut w) = self.waiting.lock() {
+                    w.clear();
+                }
+                speakers = speak();
+                self.open.store(speakers.is_some(), Ordering::Relaxed);
+                self.failed.store(speakers.is_none(), Ordering::Relaxed);
+                again = Some(Instant::now() + Duration::from_secs(3));
+            }
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        self.open.store(false, Ordering::Relaxed);
+    }
+}
+
+/// The system's default speakers or microphone.  On Windows it is the one in the list: cpal
+/// opens its own default device another way, which can fail for as long as the player runs
+/// (cpal issue 1402).
+fn usual(output: bool) -> Option<cpal::Device> {
+    let host = cpal::default_host();
+    let device = if output { host.default_output_device() } else { host.default_input_device() }?;
+    #[cfg(windows)]
+    if let Ok(id) = device.id() {
+        let same = |d: &cpal::Device| d.id().is_ok_and(|i| i == id);
+        let listed = if output { host.output_devices().ok().and_then(|mut l| l.find(same)) } else { host.input_devices().ok().and_then(|mut l| l.find(same)) };
+        if listed.is_some() {
+            return listed;
+        }
+    }
+    Some(device)
 }
 
 /// Opens the speakers for the singer's own voice (None: not possible, singing goes on without).
 fn speak(echo: Arc<Echo>) -> Option<cpal::Stream> {
-    let device = cpal::default_host().default_output_device()?;
+    let device = usual(true)?;
     let config = device.default_output_config().ok()?;
     fn build<T: SizedSample + FromSample<f32>>(device: &cpal::Device, config: cpal::SupportedStreamConfig, echo: Arc<Echo>) -> Option<cpal::Stream> {
         let channels = config.channels().max(1) as usize;
         let step = RATE as f64 / config.sample_rate() as f64;
         let mut line = vec![0.0f32; RATE as usize * 19 / 100];
         let (mut at, mut part, mut a, mut b) = (0usize, 1.0f64, 0.0f32, 0.0f32);
+        let gone = echo.clone();
         let stream = device.build_output_stream(
             config.into(),
             move |data: &mut [T], _: &cpal::OutputCallbackInfo| {
@@ -175,7 +241,11 @@ fn speak(echo: Arc<Echo>) -> Option<cpal::Stream> {
                     f.fill(T::from_sample_(v.tanh()));
                 }
             },
-            |_| {},
+            move |e| {
+                if !matches!(e.kind(), ErrorKind::DeviceChanged | ErrorKind::Xrun | ErrorKind::RealtimeDenied) {
+                    gone.broke.store(true, Ordering::Relaxed);
+                }
+            },
             Some(Duration::from_secs(5)),
         );
         let stream = stream.ok()?;
@@ -195,20 +265,22 @@ fn speak(echo: Arc<Echo>) -> Option<cpal::Stream> {
 pub struct Mic {
     stop: Arc<AtomicBool>,
     trouble: Arc<Mutex<Trouble>>,
-    /// how loud the singer is in the speakers (f32 bits, 0: not at all)
-    volume: Arc<AtomicU32>,
+    echo: Arc<Echo>,
 }
 
 impl Mic {
     /// Opens the microphone called `name` ("": the computer's own choice) and gives `heard`
     /// every frame of its line with the instant it was sung.
     pub fn open(name: &str, volume: f32, heard: impl FnMut(Instant, Heard) + Send + 'static) -> Mic {
-        let mic = Mic { stop: Arc::default(), trouble: Arc::new(Mutex::new(Trouble::None)), volume: Arc::new(AtomicU32::new(volume.to_bits())) };
-        let (stop, trouble, volume, name) = (mic.stop.clone(), mic.trouble.clone(), mic.volume.clone(), name.to_string());
+        let echo = Echo { waiting: Mutex::default(), volume: AtomicU32::new(volume.to_bits()), open: AtomicBool::new(false), broke: AtomicBool::new(false), failed: AtomicBool::new(false) };
+        let mic = Mic { stop: Arc::default(), trouble: Arc::new(Mutex::new(Trouble::None)), echo: Arc::new(echo) };
+        let (stop, echo) = (mic.stop.clone(), mic.echo.clone());
+        let _ = std::thread::Builder::new().name("karaoke-voice".into()).spawn(move || echo.run(&stop, || speak(echo.clone())));
+        let (stop, trouble, echo, name) = (mic.stop.clone(), mic.trouble.clone(), mic.echo.clone(), name.to_string());
         let _ = std::thread::Builder::new().name("karaoke-mic".into()).spawn(move || {
             let mut heard = heard;
             while !stop.load(Ordering::Relaxed) {
-                let why = run(&name, &stop, &trouble, &volume, &mut heard);
+                let why = run(&name, &stop, &trouble, &echo, &mut heard);
                 if let Ok(mut t) = trouble.lock() {
                     *t = why;
                 }
@@ -229,7 +301,12 @@ impl Mic {
     }
 
     pub fn hear_myself(&self, volume: f32) {
-        self.volume.store(volume.to_bits(), Ordering::Relaxed);
+        self.echo.volume.store(volume.to_bits(), Ordering::Relaxed);
+    }
+
+    /// The singer wants to hear themselves, but the speakers cannot be opened for it.
+    pub fn mute(&self) -> bool {
+        self.echo.failed.load(Ordering::Relaxed)
     }
 }
 
@@ -244,7 +321,7 @@ fn open(name: &str, to: Pieces, broke: &Arc<AtomicBool>) -> Result<cpal::Stream,
     let named = (!name.is_empty())
         .then(|| host.input_devices().ok()?.find(|d| d.description().is_ok_and(|n| n.name() == name)))
         .flatten();
-    let device = named.or_else(|| host.default_input_device()).ok_or(Trouble::Missing)?;
+    let device = named.or_else(|| usual(false)).ok_or(Trouble::Missing)?;
     let config = device.default_input_config().map_err(|e| self::trouble(&e))?;
     let stream = match config.sample_format() {
         SampleFormat::F32 => listen::<f32>(&device, config, to, broke.clone()),
@@ -261,7 +338,7 @@ fn open(name: &str, to: Pieces, broke: &Arc<AtomicBool>) -> Result<cpal::Stream,
 }
 
 /// Listens until told to stop or the microphone is gone; what went wrong.
-fn run(name: &str, stop: &AtomicBool, trouble: &Mutex<Trouble>, volume: &Arc<AtomicU32>, heard: &mut dyn FnMut(Instant, Heard)) -> Trouble {
+fn run(name: &str, stop: &AtomicBool, trouble: &Mutex<Trouble>, echo: &Echo, heard: &mut dyn FnMut(Instant, Heard)) -> Trouble {
     let (to, from): (Pieces, Receiver<_>) = std::sync::mpsc::channel();
     let broke = Arc::new(AtomicBool::new(false));
     let stream = match open(name, to, &broke) {
@@ -271,23 +348,11 @@ fn run(name: &str, stop: &AtomicBool, trouble: &Mutex<Trouble>, volume: &Arc<Ato
     if let Ok(mut t) = trouble.lock() {
         *t = Trouble::None;
     }
-    let echo = Arc::new(Echo { waiting: Mutex::default(), volume: volume.clone() });
-    let mut speakers: Option<cpal::Stream> = None;
     let mut live = Live::new(RATE);
     while !stop.load(Ordering::Relaxed) && !broke.load(Ordering::Relaxed) {
-        let loud = f32::from_bits(volume.load(Ordering::Relaxed)) > 0.0;
-        if loud && speakers.is_none() {
-            speakers = speak(echo.clone());
-        } else if !loud && speakers.is_some() {
-            speakers = None;
-        }
         match from.recv_timeout(Duration::from_millis(100)) {
             Ok((when, x)) => {
-                if speakers.is_some() {
-                    if let Ok(mut w) = echo.waiting.lock() {
-                        w.extend(&x);
-                    }
-                }
+                echo.put(&x);
                 for h in live.hear(&x) {
                     let ago = Duration::from_secs_f64(h.ago as f64 / RATE as f64);
                     heard(when.checked_sub(ago).unwrap_or(when), h);
@@ -322,6 +387,41 @@ mod tests {
             let right = heard.iter().filter(|h| h.pitch.is_some_and(|p| (p - 60.0).abs() < 0.15)).count();
             assert!(right as f32 > heard.len() as f32 * 0.9, "{rate}: {right} of {}", heard.len());
         }
+    }
+
+    #[test]
+    fn speakers_that_do_not_open_leave_the_microphone_alone() {
+        let echo = Echo { waiting: Mutex::default(), volume: AtomicU32::new(0.5f32.to_bits()), open: AtomicBool::new(false), broke: AtomicBool::new(false), failed: AtomicBool::new(false) };
+        let (stop, tries, opens) = (AtomicBool::new(false), AtomicU32::new(0), AtomicBool::new(false));
+        let soon = |what: &dyn Fn() -> bool| (0..100).any(|_| what() || { std::thread::sleep(Duration::from_millis(20)); false });
+        std::thread::scope(|s| {
+            s.spawn(|| {
+                echo.run(&stop, || {
+                    tries.fetch_add(1, Ordering::Relaxed);
+                    // (as slow as a system that waits before it refuses)
+                    std::thread::sleep(Duration::from_millis(200));
+                    opens.load(Ordering::Relaxed).then_some(())
+                })
+            });
+            // while they are tried and after that, what is heard is taken at once and not kept
+            let began = Instant::now();
+            for _ in 0..50 {
+                echo.put(&[0.1; 220]);
+            }
+            assert!(began.elapsed() < Duration::from_millis(100) && echo.waiting.lock().unwrap().is_empty());
+            assert!(soon(&|| echo.failed.load(Ordering::Relaxed)));
+            std::thread::sleep(Duration::from_millis(400));
+            assert_eq!(tries.load(Ordering::Relaxed), 1);
+            // switched off and on again, they are tried again at once
+            echo.volume.store(0, Ordering::Relaxed);
+            assert!(soon(&|| !echo.failed.load(Ordering::Relaxed)));
+            opens.store(true, Ordering::Relaxed);
+            echo.volume.store(0.5f32.to_bits(), Ordering::Relaxed);
+            assert!(soon(&|| echo.open.load(Ordering::Relaxed)));
+            echo.put(&[0.1; 220]);
+            assert_eq!(echo.waiting.lock().unwrap().len(), 220);
+            stop.store(true, Ordering::Relaxed);
+        });
     }
 
     #[test]

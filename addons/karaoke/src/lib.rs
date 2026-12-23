@@ -48,7 +48,7 @@ use mic::{Clock, Mic, Trouble};
 use net::Net;
 use readings::Dictionary;
 use score::{Judged, Sung};
-use screen::Paint;
+use screen::{Paint, Skip};
 use separate::Mask;
 use sound::{Sound, Wish};
 use text::{text, T};
@@ -173,12 +173,15 @@ struct Shared {
     /// the singer's loudness (0 to 1, f32 bits) and the key
     level: AtomicU32,
     key: AtomicI32,
+    /// the singer keeps the colour of their voice in another key
+    natural: AtomicBool,
     /// the rate of the sound that plays
     rate: AtomicU32,
 }
 
 struct Settings {
     vocals: f32,
+    natural: bool,
     microphone: String,
     myself: f32,
     background: String,
@@ -188,12 +191,14 @@ impl Settings {
     fn read(v: Option<&Value>) -> Settings {
         let number = |k: &str, d: f64| v.and_then(|v| v.get(k)).and_then(Value::as_f64).unwrap_or(d).clamp(0.0, 100.0) as f32;
         let words = |k: &str| v.map(|v| v.str_of(k).trim().to_string()).unwrap_or_default();
-        Settings { vocals: number("vocals", 0.0), microphone: words("microphone"), myself: number("myself", 0.0), background: words("background") }
+        let natural = v.and_then(|v| v.get("natural")).and_then(Value::as_bool).unwrap_or(true);
+        Settings { vocals: number("vocals", 0.0), natural, microphone: words("microphone"), myself: number("myself", 0.0), background: words("background") }
     }
 
     fn json(&self) -> Value {
         obj(vec![
             ("vocals", (self.vocals as f64).into()),
+            ("natural", self.natural.into()),
             ("microphone", self.microphone.clone().into()),
             ("myself", (self.myself as f64).into()),
             ("background", self.background.clone().into()),
@@ -262,6 +267,7 @@ impl Karaoke {
             sung: Mutex::default(),
             level: AtomicU32::new(0f32.to_bits()),
             key: AtomicI32::new(0),
+            natural: AtomicBool::new(true),
             rate: AtomicU32::new(0),
         };
         Karaoke {
@@ -540,10 +546,15 @@ impl Karaoke {
                 key: self.shared.key.load(Ordering::Relaxed),
                 keys: KEYS,
                 vocals: self.settings.vocals,
+                natural: self.settings.natural,
             });
+            // (not before the player has begun the song)
+            if !self.anew && self.chosen.is_none() && self.skip(position).is_some() {
+                p.skipping();
+            }
             if self.setup {
                 let microphones = self.microphones();
-                p.setup(&Setup { microphones: &microphones, microphone: &self.settings.microphone, myself: self.settings.myself, background: &self.settings.background });
+                p.setup(&Setup { microphones: &microphones, microphone: &self.settings.microphone, myself: self.settings.myself, mute: self.mic.as_ref().is_some_and(|m| m.mute()), background: &self.settings.background });
             }
         }
         self.show(p, if self.finished { 0.5 } else { 0.3 }, true, vec![])
@@ -584,6 +595,14 @@ impl Karaoke {
         let (from, count) = grid.wanted(scrolled);
         let find = obj(vec![("query", self.query.as_str().into()), ("from", (from as f64).into()), ("count", (count as f64).into())]);
         self.show(p, 0.4, !alone, vec![("find", find)])
+    }
+
+    /// The jump over the part without lyrics at this second of the song, if it is in one.
+    fn skip(&self, now: f64) -> Option<Skip> {
+        match &lock(&self.shared.song).1 {
+            Ready::Yes(song) => screen::skip(&song.lines, &song.melody.notes, now, self.duration),
+            _ => None,
+        }
     }
 
     fn sing(&self, p: &mut Paint, song: &Song, now: f64, h: f64) {
@@ -669,6 +688,12 @@ impl Karaoke {
                 self.ask("restart_sound", vec![]);
                 self.save();
             }
+            "natural" => {
+                self.settings.natural = !self.settings.natural;
+                self.apply();
+                self.ask("restart_sound", vec![]);
+                self.save();
+            }
             "down" => turn(key - 1),
             "up" => turn(key + 1),
             "keep" => turn(0),
@@ -712,19 +737,17 @@ impl Karaoke {
                 self.finished = false;
                 self.ask("next", vec![]);
             }
-            "finish" => {
-                let song = match &lock(&self.shared.song).1 {
-                    Ready::Yes(s) => Some(s.clone()),
-                    _ => None,
-                };
-                if let Some(song) = song.filter(|s| !s.melody.notes.is_empty()) {
-                    self.ask("pause", vec![]);
-                    let at = lock(&self.shared.clock).at;
-                    self.judged_at = None;
-                    self.judge(&song, at, false);
-                    self.finished = true;
+            "skip" => {
+                let now = lock(&self.shared.clock).at;
+                match self.skip(now) {
+                    Some(Skip::To(at)) => {
+                        self.ask("seek", vec![("position", at.into())]);
+                    }
+                    Some(Skip::End) => self.finish(),
+                    None => {}
                 }
             }
+            "finish" => self.finish(),
             k if k.starts_with("song:") => {
                 let song = self.found.as_ref().and_then(|f| f.list.iter().find(|e| e.key() == k)).cloned();
                 if let Some(song) = song {
@@ -747,8 +770,24 @@ impl Karaoke {
         None
     }
 
+    /// The score of what was sung so far.
+    fn finish(&mut self) {
+        let song = match &lock(&self.shared.song).1 {
+            Ready::Yes(s) => Some(s.clone()),
+            _ => None,
+        };
+        if let Some(song) = song.filter(|s| !s.melody.notes.is_empty()) {
+            self.ask("pause", vec![]);
+            let at = lock(&self.shared.clock).at;
+            self.judged_at = None;
+            self.judge(&song, at, false);
+            self.finished = true;
+        }
+    }
+
     fn apply(&self) {
         self.shared.level.store((self.settings.vocals / 100.0).to_bits(), Ordering::Relaxed);
+        self.shared.natural.store(self.settings.natural, Ordering::Relaxed);
         if let Some(m) = &self.mic {
             m.hear_myself(self.settings.myself / 100.0);
         }
@@ -767,8 +806,10 @@ impl Addon for Karaoke {
     fn info(&self) -> String {
         let setting = |key: &str, label: T, kind: &str, help: T| {
             let mut v = vec![("key", key.into()), ("label", text(false, label).into()), ("kind", kind.into()), ("help", text(false, help).into())];
-            if kind == "number" {
-                v.extend([("default", 0.0.into()), ("min", 0.0.into()), ("max", 100.0.into())]);
+            match kind {
+                "number" => v.extend([("default", 0.0.into()), ("min", 0.0.into()), ("max", 100.0.into())]),
+                "toggle" => v.push(("default", true.into())),
+                _ => {}
             }
             obj(v)
         };
@@ -784,6 +825,7 @@ impl Addon for Karaoke {
                 "settings",
                 Value::Arr(vec![
                     setting("vocals", T::Vocals, "number", T::VocalsHelp),
+                    setting("natural", T::Natural, "toggle", T::NaturalHelp),
                     setting("microphone", T::Microphone, "text", T::MicrophoneHelp),
                     setting("myself", T::Myself, "number", T::MyselfHelp),
                     setting("background", T::Background, "text", T::BackgroundHelp),
@@ -857,6 +899,8 @@ impl Addon for Karaoke {
             voice: song.as_ref().map(|s| (&s.mask, second)),
             level: f32::from_bits(self.shared.level.load(Ordering::Relaxed)),
             key: self.shared.key.load(Ordering::Relaxed),
+            // (between the notes: about as high as people sing)
+            natural: self.shared.natural.load(Ordering::Relaxed).then(|| song.as_ref().and_then(|s| s.melody.height(second)).unwrap_or(260.0)),
         };
         sound.run(x, wish);
         self.follows = (path, second + (x.len() / channels.max(1)) as f64 / rate.max(1) as f64);
@@ -913,6 +957,31 @@ mod tests {
         // without the listening network everything the voice holds is there
         let (m, _) = sung(&line, &flux, &vec![0.0; n], "", 14.0);
         assert!(m.notes.iter().any(|n| n.semitone > 70));
+    }
+
+    #[test]
+    fn the_button_that_skips_comes_and_goes_with_the_parts_without_lyrics() {
+        let mut k = Karaoke::new(unsafe { Host::from_raw(std::ptr::null()) });
+        let melody = Melody { notes: vec![melody::Note { start: 20.0, end: 22.0, semitone: 60 }], step: 0.0116, ..Melody::default() };
+        let lines = vec![words::Line { start: 20.0, end: 22.0, pieces: vec![] }];
+        let song = Song { mask: Mask::flat(4, 0), melody, lines, pages: vec![] };
+        *lock(&k.shared.song) = ("/a.flac".into(), Ready::Yes(Arc::new(song)));
+        (k.open, k.on, k.begun) = (true, true, true);
+        let frame = |k: &mut Karaoke, state: &str, at: f64| {
+            let m = parse(&format!(r#"{{"event": "frame", "state": "{state}", "position": {at}, "duration": 40, "song": {{"path": "/a.flac"}}}}"#)).unwrap();
+            k.stage(&m).to_string().contains(r#""skip""#)
+        };
+        // (paused too)
+        let shown = [("playing", 2.0), ("paused", 2.0), ("playing", 15.0), ("playing", 21.0), ("playing", 23.0), ("playing", 25.0)].map(|(s, at)| frame(&mut k, s, at));
+        assert_eq!(shown, [true, true, false, false, false, true]);
+        // a click after the last line shows the score; before a line it does not
+        let click = parse(r#"{"key": "skip", "value": true}"#).unwrap();
+        for (at, score) in [(2.0, false), (21.0, false), (25.0, true)] {
+            frame(&mut k, "playing", at);
+            k.input(&click);
+            assert_eq!(k.finished, score, "{at}");
+        }
+        assert!(!frame(&mut k, "playing", 26.0));
     }
 
     /// Sing again on the score: the player still tells the song's end until it plays again.

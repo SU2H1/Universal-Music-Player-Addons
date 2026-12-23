@@ -134,6 +134,8 @@ pub struct Steering {
     pub key: i32,
     pub keys: i32,
     pub vocals: f32,
+    /// the singer's voice keeps its colour in another key
+    pub natural: bool,
 }
 
 /// What the panel for the microphone and the background shows.
@@ -142,6 +144,8 @@ pub struct Setup<'a> {
     /// the one chosen (empty: the computer's own)
     pub microphone: &'a str,
     pub myself: f32,
+    /// one's own voice cannot come out of the speakers
+    pub mute: bool,
     pub background: &'a str,
 }
 
@@ -185,6 +189,12 @@ impl Paint {
         let (fill, color) = if first { (GOOD, DARK) } else { (PILL, WHITE) };
         self.button(key, (x, y, d, d), d / 2.0, Some(fill), self.t(tip));
         self.sign(icon, (x + d * 0.3, y + d * 0.3, d * 0.4, d * 0.4), color);
+    }
+
+    /// The little switch in a button: `x` is its left side, `y` its middle.
+    fn switch(&mut self, (x, y): (f64, f64), u: f64, on: bool) {
+        self.rect((x, y - 10.0 * u, 38.0 * u, 20.0 * u), 10.0 * u, if on { GOOD } else { "#ffffff38" });
+        self.circle(x + if on { 28.0 } else { 10.0 } * u, y, 7.0 * u, if on { DARK } else { WHITE });
     }
 
     fn slider(&mut self, key: &str, (x, y, w, h): Area, value: f64, fill: &str, tip: T) {
@@ -424,12 +434,27 @@ impl Paint {
         let on = b.vocals > 0.0;
         self.button("singer", (x, y, 200.0 * u, tall), tall / 2.0, Some(if on { "#2f9bff70" } else { PILL }), self.t(if on { T::SingerOff } else { T::SingerOn }));
         self.text_in(x + 18.0 * u, half, 122.0 * u, 16.0 * u, "left", WHITE, self.t(T::Singer));
-        self.rect((x + 148.0 * u, half - 10.0 * u, 38.0 * u, 20.0 * u), 10.0 * u, if on { GOOD } else { "#ffffff38" });
-        self.circle(x + if on { 176.0 } else { 158.0 } * u, half, 7.0 * u, if on { DARK } else { WHITE });
+        self.switch((x + 148.0 * u, half), u, on);
+        // (over the key, and only while there is a voice in another key)
+        if b.key != 0 && b.vocals > 0.0 {
+            let (wide, tall) = (244.0 * u, 36.0 * u);
+            let (x, y) = (mid + 254.0 * u, top - tall - 8.0 * u);
+            self.button("natural", (x, y, wide, tall), tall / 2.0, Some(if b.natural { "#1c4a80f0" } else { "#1b2136f0" }), self.t(T::NaturalHelp));
+            self.text_in(x + 16.0 * u, y + tall / 2.0, wide - 74.0 * u, 15.0 * u, "left", WHITE, self.t(T::Natural));
+            self.switch((x + wide - 50.0 * u, y + tall / 2.0), u, b.natural);
+        }
         self.slider("vocals", (x + 218.0 * u, half, 108.0 * u, 6.0 * u), b.vocals as f64 / 100.0, WHITE, T::VocalsHelp);
         self.text(x + 338.0 * u, half, 15.0 * u, "left", WHITE, &format!("{:.0}%", b.vocals));
         self.pill("finish", (w - 214.0 * u, y, 186.0 * u, tall), Icon::Flag, T::Finish, true);
         self.pill("setup", (w - 418.0 * u, y, 194.0 * u, tall), Icon::Mic, T::Setup, false);
+    }
+
+    /// The button over the bar in a part without lyrics.
+    pub fn skipping(&mut self) {
+        let u = self.whole();
+        let (w, h) = self.full;
+        let (wide, tall) = (270.0 * u, 50.0 * u);
+        self.pill("skip", ((w - wide) / 2.0, h - BOTTOM * u - tall - 22.0 * u, wide, tall), Icon::Next, T::Skip, true);
     }
 
     /// The buttons under the score.
@@ -495,7 +520,8 @@ impl Paint {
         self.slider("myself", (left + 200.0 * u, y, room - 270.0 * u, 6.0 * u), b.myself as f64 / 100.0, GOOD, T::Myself);
         self.text(left + room, y, 16.0 * u, "right", WHITE, &format!("{:.0}%", b.myself));
         y += 30.0 * u;
-        self.text_in(left, y, room, 14.0 * u, "left", SOFT, self.t(T::MyselfHint));
+        let (color, hint) = if b.mute { (GOOD, T::MyselfNot) } else { (SOFT, T::MyselfHint) };
+        self.text_in(left, y, room, 14.0 * u, "left", color, self.t(hint));
         y += 48.0 * u;
         self.text(left, y, 20.0 * u, "left", WHITE, self.t(T::Background));
         let name = match b.background {
@@ -557,9 +583,10 @@ mod tests {
                 let song = Entry { path: "/m/a.flac".into(), title: "A".into(), artist: "B".into(), duration: 200.0 };
                 p.choice(&Grid::new(w, h, true), "", Some(&songs(4)), Some((&song, "back", T::GoOn)));
                 p.top(true, Some(("A", "B")), true);
-                p.steering(&Steering { playing: true, at: 3.0, duration: 200.0, seeking: None, key: -2, keys: 6, vocals: 100.0 });
+                p.steering(&Steering { playing: true, at: 3.0, duration: 200.0, seeking: None, key: -2, keys: 6, vocals: 100.0, natural: true });
+                p.skipping();
                 p.after(true);
-                p.setup(&Setup { microphones: &mics, microphone: "Microphone 3", myself: 20.0, background: "/v/sea.mp4" });
+                p.setup(&Setup { microphones: &mics, microphone: "Microphone 3", myself: 20.0, mute: ja, background: "/v/sea.mp4" });
                 let mut keys = vec![];
                 for v in &p.shapes {
                     if !matches!(v.str_of("kind"), "button" | "slider" | "field" | "scroll") {
@@ -572,7 +599,7 @@ mod tests {
                     assert!(!keys.contains(&key) || key == "choose" || key == "again", "{key} is there twice");
                     keys.push(key);
                 }
-                for key in ["query", "songs:", "back", "choose", "full", "close", "seek", "play", "again", "down", "keep", "up", "singer", "vocals", "setup", "finish", "next", "microphones", "myself", "background", "cover"] {
+                for key in ["query", "songs:", "back", "choose", "full", "close", "seek", "play", "again", "down", "keep", "up", "singer", "vocals", "natural", "setup", "finish", "skip", "next", "microphones", "myself", "background", "cover"] {
                     assert!(keys.iter().any(|k| k == key), "{key} is there: {keys:?}");
                 }
             }
