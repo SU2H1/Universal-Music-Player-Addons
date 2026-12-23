@@ -1,3 +1,6 @@
 /target/
 /out/
 __pycache__/
+
+# what an add-on's prepare.py fetches; ignored on every branch, so that it is never committed
+/addons/*/data/

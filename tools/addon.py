@@ -12,7 +12,9 @@ An add-on is a folder of addons/ with a Rust crate.  Its Cargo.toml says which p
   platforms = ["windows-x64", ...]      only when it is not made for every platform
 
 Everything else in index.json comes from the add-on itself: `collect` loads the built library
-as the player does and reads its description.  Standard library only (Python 3.11 or newer).
+as the player does and reads its description.  A library built for another kind of processor
+cannot be loaded, so `--loadable DIR` names the same ones built for this computer.  Standard
+library only (Python 3.11 or newer).
 """
 
 import argparse
@@ -145,6 +147,12 @@ def check_system(path, platform):
         found = re.findall(r"\bminos (\d+(?:\.\d+)*)", output_of("otool", "-l", str(path)))
         if not found or max(numbers(v) for v in found) > MAX_MACOS:
             raise Problem(f"{path.name} needs macOS {', '.join(found) or '(unknown)'}; the player runs on 12.")
+        # the build may come from an Intel Mac; an Apple Silicon one loads only its own code, signed
+        archs = output_of("lipo", "-archs", str(path)).split()
+        if archs != ["arm64"]:
+            raise Problem(f"{path.name} is made for {', '.join(archs)}, not for arm64.")
+        if subprocess.run(["codesign", "--verify", "--strict", str(path)]).returncode != 0:
+            raise Problem(f"{path.name} is not signed, so Apple Silicon would refuse it.")
 
 
 def check_info(addon, info):
@@ -157,16 +165,18 @@ def check_info(addon, info):
         raise Problem(f"{where}: it calls itself version {info.get('version')}, but its Cargo.toml says {addon['version']}.")
 
 
-def collect(platform, out, target):
+def collect(platform, out, target, loadable=None):
     out.mkdir(parents=True, exist_ok=True)
     prefix, ext = PLATFORMS[platform]
     for addon in addons():
         if platform not in addon["platforms"]:
             continue
-        built = target / f"{prefix}{addon['library']}{ext}"
-        if not built.is_file():
-            raise Problem(f"addons/{addon['name']}: {built} was not built (is its crate-type cdylib?).")
-        info = describe(built)
+        library = f"{prefix}{addon['library']}{ext}"
+        built, loaded = target / library, (loadable or target) / library
+        for path in (built, loaded):
+            if not path.is_file():
+                raise Problem(f"addons/{addon['name']}: {path} was not built (is its crate-type cdylib?).")
+        info = describe(loaded)
         check_info(addon, info)
         check_system(built, platform)
         size = built.stat().st_size
@@ -257,6 +267,7 @@ def main():
     c.add_argument("--platform", choices=PLATFORMS, required=True)
     c.add_argument("--out", type=Path, default=ROOT / "out")
     c.add_argument("--target", type=Path, default=ROOT / "target" / "release")
+    c.add_argument("--loadable", type=Path)
     p = commands.add_parser("publish")
     p.add_argument("--files", type=Path, required=True)
     args = parser.parse_args()
@@ -267,7 +278,7 @@ def main():
             new = [tag_of(a) for a in every if not listed(index, a)]
             print(f"any={str(bool(every)).lower()}\nnew={' '.join(new)}")
         elif args.command == "collect":
-            collect(args.platform, args.out, args.target)
+            collect(args.platform, args.out, args.target, args.loadable)
         else:
             publish(args.files)
     except Problem as e:
