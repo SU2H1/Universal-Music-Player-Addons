@@ -1,0 +1,235 @@
+#!/usr/bin/env python3
+"""Fetches and packs what the Karaoke add-on carries inside its file (run once before
+`cargo build`; standard library only):
+
+* data/model.bin     the weights of Spleeter's 2-stem model (Deezer, MIT licence), which take the
+                     singer out of a song: 16-bit floats, from the ONNX conversion of the sherpa-onnx
+                     project (k2-fsa), checked by SHA-256.
+* data/readings.bin  the readings of Japanese words for the small kana above the kanji: the
+                     IPA dictionary (mecab-ipadic, NAIST licence), checked by SHA-256.
+
+Both are made the same way every time, so the add-on's file can be built again.
+"""
+import hashlib
+import io
+import os
+import re
+import struct
+import sys
+import tarfile
+import time
+import urllib.request
+import zlib
+
+HERE = os.path.dirname(os.path.abspath(__file__))
+DATA = os.path.join(HERE, "data")
+CACHE = os.path.join(DATA, "download")
+MODEL_URL = ("https://github.com/k2-fsa/sherpa-onnx/releases/download/source-separation-models/"
+             "sherpa-onnx-spleeter-2stems-fp16.tar.bz2")
+MODEL_SHA = "d54561979bd2e08a51e7dbd99ac36bb47564e089eefd403636dbca93e811bba2"
+DICT_COMMIT = "61b90ba6e669dc2d7d533d4a80d206f3b31d52b1"
+DICT_URL = f"https://github.com/taku910/mecab/archive/{DICT_COMMIT}.tar.gz"
+# (the archive's own bytes may change when GitHub packs it again: the files read are checked)
+DICT_SHA = "e508a855ab63541c7093c0e0dbe5b08bb0a98ddafb8bcbfd103f3c129a80f74e"
+
+
+def fetch(url, name):
+    path = os.path.join(CACHE, name)
+    if os.path.exists(path):
+        return open(path, "rb").read()
+    os.makedirs(CACHE, exist_ok=True)
+    for i in range(4):
+        try:
+            with urllib.request.urlopen(url, timeout=120) as r:
+                data = r.read()
+            break
+        except OSError as e:
+            if i == 3:
+                raise
+            print(f"{url}: {e}, trying again", file=sys.stderr)
+            time.sleep(5 * (i + 1))
+    with open(path + ".tmp", "wb") as f:
+        f.write(data)
+    os.replace(path + ".tmp", path)
+    return data
+
+
+def check(data, sha, what):
+    got = hashlib.sha256(data).hexdigest()
+    if got != sha:
+        sys.exit(f"ERROR: {what} has the SHA-256 {got}, not {sha}")
+
+
+# ------------------------------------------------------------------- the ONNX file ---
+def fields(buf):
+    """The fields of a protobuf message: (number, value)."""
+    i = 0
+
+    def varint(i):
+        n = shift = 0
+        while True:
+            b = buf[i]
+            i += 1
+            n |= (b & 127) << shift
+            if b < 128:
+                return n, i
+            shift += 7
+
+    while i < len(buf):
+        key, i = varint(i)
+        kind = key & 7
+        if kind == 0:
+            v, i = varint(i)
+        elif kind == 2:
+            n, i = varint(i)
+            v = buf[i:i + n]
+            i += n
+        elif kind == 5:
+            v = buf[i:i + 4]
+            i += 4
+        elif kind == 1:
+            v = buf[i:i + 8]
+            i += 8
+        else:
+            sys.exit("ERROR: the model is not a protobuf file")
+        yield key >> 3, v
+
+
+def tensors(onnx):
+    """The weights of an ONNX file by name, with the names Identity nodes give them."""
+    graph = next(v for n, v in fields(onnx) if n == 7)
+    out, same = {}, {}
+    for n, v in fields(graph):
+        if n == 5:  # initializer
+            name, raw, dims = "", b"", []
+            for k, x in fields(v):
+                if k == 1:
+                    dims += [x] if isinstance(x, int) else list(x)
+                elif k == 8:
+                    name = bytes(x).decode()
+                elif k == 9:
+                    raw = bytes(x)
+            out[name] = raw
+        elif n == 1:  # node
+            ins, outs, op = [], [], ""
+            for k, x in fields(v):
+                if k == 1:
+                    ins.append(bytes(x).decode())
+                elif k == 2:
+                    outs.append(bytes(x).decode())
+                elif k == 4:
+                    op = bytes(x).decode()
+            if op == "Identity":
+                same[outs[0]] = ins[0]
+    for name, source in same.items():
+        out[name] = out[source]
+    return out
+
+
+def model():
+    data = fetch(MODEL_URL, "model.tar.bz2")
+    check(data, MODEL_SHA, "the separation model")
+    tar = tarfile.open(fileobj=io.BytesIO(data), mode="r:bz2")
+    # the order src/net.rs reads them in: (name, numbers)
+    order = []
+    ch = [2, 16, 32, 64, 128, 256, 512]
+    for i in range(6):
+        n = "" if i == 0 else str(i)
+        order += [(f"conv{n}.weight", ch[i] * ch[i + 1] * 25), (f"conv{n}.bias", ch[i + 1])]
+        if i < 5:
+            order += [(f"bn{n}.{k}", ch[i + 1]) for k in ("weight", "bias", "running_mean", "running_var")]
+    up_in, up_out = [512, 512, 256, 128, 64, 32], [256, 128, 64, 32, 16, 1]
+    for i in range(6):
+        order += [(f"up{i + 1}.weight", up_in[i] * up_out[i] * 25), (f"up{i + 1}.bias", up_out[i])]
+        order += [(f"bn{i + 5}.{k}", up_out[i]) for k in ("weight", "bias", "running_mean", "running_var")]
+    order += [("up7.weight", 32), ("up7.bias", 2)]
+    out = [b"UMPKNET1"]
+    for part in ("vocals", "accompaniment"):
+        member = next(m for m in tar.getmembers() if m.name.endswith(f"/{part}.fp16.onnx"))
+        t = tensors(memoryview(tar.extractfile(member).read()))
+        for name, numbers in order:
+            if len(t[name]) != numbers * 2:
+                sys.exit(f"ERROR: {part} {name} holds {len(t[name]) // 2} numbers, not {numbers}")
+            out.append(t[name])
+    return b"".join(out)
+
+
+# ----------------------------------------------------------------- the dictionary ---
+def hiragana(s):
+    return "".join(chr(ord(c) - 0x60) if "ァ" <= c <= "ヶ" else c for c in s)
+
+
+def readings():
+    data = fetch(DICT_URL, "mecab.tar.gz")
+    tar = tarfile.open(fileobj=io.BytesIO(data), mode="r:gz")
+    files = {}
+    for m in tar.getmembers():
+        if "/mecab-ipadic/" in m.name and re.search(r"\.csv$|matrix\.def$|unk\.def$|char\.def$", m.name):
+            files[m.name.rsplit("/", 1)[1]] = tar.extractfile(m).read()
+    h = hashlib.sha256()
+    for name in sorted(files):
+        h.update(name.encode() + b"\0" + files[name])
+    if h.hexdigest() != DICT_SHA:
+        sys.exit(f"ERROR: the dictionary has the SHA-256 {h.hexdigest()}, not {DICT_SHA}")
+    words = {}
+    for name, raw in files.items():
+        if not name.endswith(".csv"):
+            continue
+        for line in raw.decode("euc_jp").splitlines():
+            p = line.split(",")
+            surface, left, right, cost = p[0], int(p[1]), int(p[2]), int(p[3])
+            reading = hiragana(p[11]) if len(p) > 11 else ""
+            key = (surface, left, right)
+            if key not in words or cost < words[key][0]:
+                words[key] = (cost, "" if reading in ("*", hiragana(surface)) else reading)
+    unk = {}
+    for line in files["unk.def"].decode("euc_jp").splitlines():
+        p = line.split(",")
+        k = (p[0], int(p[1]), int(p[2]))
+        unk[k] = min(int(p[3]), unk.get(k, 1 << 30))
+    lines = files["matrix.def"].decode("ascii").split("\n")
+    n_right, n_left = map(int, lines[0].split())
+    matrix = [0] * (n_right * n_left)
+    for line in lines[1:]:
+        if line.strip():
+            r, l, c = map(int, line.split())
+            matrix[r * n_left + l] = c
+    kinds = ["DEFAULT", "KANJI", "HIRAGANA", "KATAKANA", "ALPHA", "NUMERIC", "SYMBOL"]
+    out = io.BytesIO()
+    out.write(struct.pack("<HH", n_right, n_left))
+    out.write(struct.pack(f"<{len(matrix)}h", *matrix))
+    rows = [(kinds.index(k), l, r, c) for (k, l, r), c in sorted(unk.items()) if k in kinds]
+    out.write(struct.pack("<I", len(rows)))
+    for r in rows:
+        out.write(struct.pack("<HHHh", *r))
+    # words by their UTF-8 bytes: the numbers first, then the texts, each with its length
+    items = sorted((s.encode(), l, r, c, y.encode()) for (s, l, r), (c, y) in words.items())
+    items = [i for i in items if len(i[0]) < 256 and len(i[4]) < 256]
+    out.write(struct.pack("<I", len(items)))
+    for col, fmt in ((1, "H"), (2, "H"), (3, "h")):
+        out.write(struct.pack(f"<{len(items)}{fmt}", *(i[col] for i in items)))
+    out.write(bytes(len(i[0]) for i in items))
+    out.write(bytes(len(i[4]) for i in items))
+    out.write(b"".join(i[0] for i in items))
+    out.write(b"".join(i[4] for i in items))
+    print(f"{len(items)} words")
+    c = zlib.compressobj(9, zlib.DEFLATED, -15)
+    return b"UMPKDIC1" + struct.pack("<I", out.tell()) + c.compress(out.getvalue()) + c.flush()
+
+
+def main():
+    os.makedirs(DATA, exist_ok=True)
+    for name, make in (("model.bin", model), ("readings.bin", readings)):
+        path = os.path.join(DATA, name)
+        if os.path.exists(path):
+            print(f"{name} is there already")
+            continue
+        data = make()
+        with open(path + ".tmp", "wb") as f:
+            f.write(data)
+        os.replace(path + ".tmp", path)
+        print(f"{name}: {len(data)} bytes, sha256 {hashlib.sha256(data).hexdigest()}")
+
+
+if __name__ == "__main__":
+    main()

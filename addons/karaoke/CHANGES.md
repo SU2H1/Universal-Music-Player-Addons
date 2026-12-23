@@ -1,0 +1,9 @@
+# Karaoke
+
+## 1.0.0
+
+The first version. Right-click a song and choose **Add-ons ▸ Sing (karaoke)**: the singer is taken out of the song, its synced lyrics fill with colour with the readings of the kanji above them, the notes to sing scroll by with your own voice over them, and at the end your singing gets a score out of 100. Scoops (しゃくり), kobushi (こぶし), falls (フォール) and vibrato (ビブラート) are counted. The key, the original singer's volume, the microphone and the background (the song's cover, a picture or a video) can be chosen.
+
+Use headphones, or the microphone hears the speakers too. The microphone's sound stays on your computer and is not saved. The times of the words within a line, the readings and the notes are worked out from the recording, so some are not exact. It needs Universal Music Player 2.44.0 or later on a computer.
+
+It carries Spleeter's network by Deezer (MIT License) and the readings of the IPA dictionary (mecab-ipadic, Nara Institute of Science and Technology); their licences are in `NOTICES.txt` beside the source and inside the file.
