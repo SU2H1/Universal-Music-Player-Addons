@@ -165,7 +165,8 @@ impl Paint {
             let hit = judged.notes.get(*i).copied().flatten();
             self.rect(r, thick / 2.0, "#ffffff30");
             if let Some(hit) = hit {
-                let done = (((now - late - n.start) / n.length()).clamp(0.0, 1.0) * r.2).max(0.0);
+                // (a note sung right in part lights up whole, at once)
+                let done = if hit >= 1.0 { r.2 } else { ((now - late - n.start) / n.length()).clamp(0.0, 1.0) * r.2 };
                 let color = match hit {
                     h if h >= 0.55 => GOOD,
                     h if h > 0.05 => POOR,
