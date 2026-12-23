@@ -1,5 +1,9 @@
 # Karaoke
 
+## 1.1.0
+
+Karaoke opens by itself, without a song playing: click **Karaoke** in the player's sidebar or on its Library page and choose the song on the karaoke screen, from the list of your songs with its search box. **Choose a song** in the bar below takes you back to the list at any time, also from the score, and **Back** goes on where you were. A song's menu still has **Add-ons ▸ Sing (karaoke)**, which sings several chosen songs one after the other. It needs Universal Music Player 2.46.0 or later.
+
 ## 1.0.1
 
 The line of your own voice on the pitch bar is drawn calmly: the trembling and the small waves of a voice no longer show in it, and it still steps from note to note. The score, vibrato and the other techniques are heard as before.
