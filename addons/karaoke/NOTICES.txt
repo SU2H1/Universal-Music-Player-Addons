@@ -1,4 +1,4 @@
-The Karaoke add-on carries these three works inside its file (prepare.py fetches and packs them).
+The Karaoke add-on carries these four works inside its file (prepare.py fetches and packs them).
 The add-on itself is under the GNU General Public License, version 3.
 
 
@@ -103,7 +103,33 @@ from and not be held liable to the user for any such damages as noted
 above as far as the program is concerned.
 
 
-3. The weights of YAMNet, which tell the singer from a guitar
+3. The weights of SwiftF0, which hear how high the singer sings
+   https://github.com/lars76/swift-f0
+
+MIT License
+
+Copyright (c) 2025-2026 Lars Nieradzik
+
+Permission is hereby granted, free of charge, to any person obtaining a copy
+of this software and associated documentation files (the "Software"), to deal
+in the Software without restriction, including without limitation the rights
+to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+copies of the Software, and to permit persons to whom the Software is
+furnished to do so, subject to the following conditions:
+
+The above copyright notice and this permission notice shall be included in all
+copies or substantial portions of the Software.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+SOFTWARE.
+
+
+4. The weights of YAMNet, which tell the singer from a guitar
    https://github.com/tensorflow/models/tree/master/research/audioset/yamnet
    (changed: the batch normalisation is folded into the convolutions, each weight is stored as
    one byte, and of the last layer only the sounds Singing, Musical instrument and Song are kept)

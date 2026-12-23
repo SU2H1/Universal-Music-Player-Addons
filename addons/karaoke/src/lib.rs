@@ -15,6 +15,7 @@
 
 pub mod align;
 pub mod ear;
+pub mod heights;
 pub mod look;
 pub mod melody;
 pub mod mic;
@@ -42,6 +43,7 @@ use ump_addon::json::{obj, parse, Value};
 use ump_addon::{export_addon, Addon, Host, LOG_WARNING};
 
 use ear::Ear;
+use heights::Heights;
 use look::{Entry, Found, Grid, Setup, Steering};
 use melody::Melody;
 use mic::{Clock, Mic, Trouble};
@@ -60,12 +62,16 @@ static MODEL: &[u8] = include_bytes!("../data/model.bin");
 static READINGS: &[u8] = include_bytes!("../data/readings.bin");
 #[cfg(karaoke_data)]
 static EAR: &[u8] = include_bytes!("../data/ear.bin");
+#[cfg(karaoke_data)]
+static HEIGHTS: &[u8] = include_bytes!("../data/heights.bin");
 #[cfg(not(karaoke_data))]
 static MODEL: &[u8] = &[];
 #[cfg(not(karaoke_data))]
 static READINGS: &[u8] = &[];
 #[cfg(not(karaoke_data))]
 static EAR: &[u8] = &[];
+#[cfg(not(karaoke_data))]
+static HEIGHTS: &[u8] = &[];
 
 const KEYS: i32 = 6;
 
@@ -77,6 +83,11 @@ fn network() -> Option<&'static Net> {
 fn listener() -> Option<&'static Ear> {
     static EARS: OnceLock<Option<Ear>> = OnceLock::new();
     EARS.get_or_init(|| Ear::read(EAR)).as_ref()
+}
+
+fn heights() -> Option<&'static Heights> {
+    static H: OnceLock<Option<Heights>> = OnceLock::new();
+    H.get_or_init(|| Heights::read(HEIGHTS)).as_ref()
 }
 
 fn dictionary() -> Option<&'static Dictionary> {
@@ -97,27 +108,31 @@ pub struct Song {
     pub pages: Vec<(f64, f64)>,
 }
 
+/// A line with notes for less of its time than this is looked at again.
+const POOR: f64 = 0.4;
+
 /// The notes to sing and the lyrics' lines, from the voice's `line`: only what the singer
 /// sings, not the instruments the voice still holds (`odds` of `singer.rs`).
 fn sung(line: &pitch::Line, flux: &[f32], odds: &[f32], lyrics: &str, length: f64) -> (Melody, Vec<Line>) {
-    let read = |usual: f32, more: &dyn Fn(f64) -> f32, allowed: &dyn Fn(f64) -> bool| {
-        let sings = singer::sings(odds, |at| usual + more(at));
-        let pitch = line.pitch.iter().zip(&sings).map(|(p, s)| p.filter(|_| *s)).collect();
-        (melody::read(&pitch::Line { pitch, level: line.level.clone() }, flux, separate::VOICE_RATE, allowed), sings)
+    let read = |more: &dyn Fn(f64) -> f32, allowed: &dyn Fn(f64) -> bool, faint: &dyn Fn(f64) -> bool| {
+        let sings = singer::sings(odds, more);
+        let at = |f| pitch::seconds(f, separate::VOICE_RATE);
+        let pitch = (0..sings.len()).map(|f| if faint(at(f)) { line.faint[f] } else { line.pitch[f] }.filter(|_| sings[f])).collect();
+        (melody::read(&pitch::Line { pitch, faint: vec![], level: line.level.clone() }, flux, separate::VOICE_RATE, allowed), sings)
     };
     let lines_of = |(all, sings): &(Melody, Vec<bool>)| {
         words::lines(lyrics, dictionary(), all, &singer::heard(line, sings), length)
     };
     // the words first: they say where the singer is to be heard, and only what is sung in a
     // line is a note to sing (not the choirs and shouts between the lines)
-    let mut all = read(0.0, &|_| 0.0, &|_| true);
+    let mut all = read(&|_| 0.0, &|_| true, &|_| false);
     let mut lines = lines_of(&all);
     // a voice that does not sound like most (a synthetic one, a whisper) is known by where the
     // lines begin; without lyrics, by there being next to nothing else
     let begins: Vec<f64> = lines.iter().map(|l| l.start).collect();
     let unlike = singer::unlike(odds, &begins);
     if unlike > 0.0 {
-        all = read(unlike, &|_| 0.0, &|_| true);
+        all = read(&|_| unlike, &|_| true, &|_| false);
         lines = lines_of(&all);
     }
     if lines.is_empty() {
@@ -125,10 +140,23 @@ fn sung(line: &pitch::Line, flux: &[f32], odds: &[f32], lyrics: &str, length: f6
     }
     let within = |at: f64| {
         let i = lines.partition_point(|l| l.start - 0.15 <= at);
-        i > 0 && at < lines[i - 1].end + 0.3
+        (i > 0 && at < lines[i - 1].end + 0.3).then(|| i - 1)
     };
-    let melody = read(unlike, &|at| if within(at) { singer::IN_A_LINE } else { 0.0 }, &within).0;
-    (melody, lines)
+    let inside = |at: f64| within(at).is_some();
+    let melody = read(&|at| unlike + if inside(at) { singer::IN_A_LINE } else { 0.0 }, &inside, &|_| false).0;
+    // a line that is sung has notes: where next to none were found (a hoarse voice, rap, many
+    // voices at once), what may be one counts too
+    let poor: Vec<bool> = lines.iter().map(|l| melody.sung(l.start, l.end) < POOR * (l.end - l.start)).collect();
+    if !poor.contains(&true) {
+        return (melody, lines);
+    }
+    let faint = |at: f64| within(at).is_some_and(|i| poor[i]);
+    let more = |at: f64| match within(at) {
+        Some(i) if poor[i] => singer::IN_A_POOR_LINE,
+        Some(_) => singer::IN_A_LINE,
+        None => 0.0,
+    };
+    (read(&|at| unlike + more(at), &inside, &faint).0, lines)
 }
 
 /// Prepares a song: `lyrics` is its .lrc text ("": none).
@@ -143,10 +171,14 @@ pub fn prepare(ffmpeg: &str, path: &str, lyrics: &str, stop: &AtomicBool, progre
     let parts = separate::separate(net, &x, stop, &|p| progress(0.1 + 0.68 * p)).ok_or(T::Failed)?;
     let song = singer::small(&x);
     drop(x);
-    let line = pitch::track(&parts.voice, separate::VOICE_RATE);
+    let little = singer::small_voice(&parts.voice);
+    let line = match heights() {
+        Some(h) => heights::line(&parts.voice, &h.track(&little, stop)),
+        None => pitch::track(&parts.voice, separate::VOICE_RATE),
+    };
     let flux = melody::flux(&parts.voice);
     progress(0.84);
-    let odds = singer::odds(listener(), &line, &parts.voice, &song, stop);
+    let odds = singer::odds(listener(), &line, &parts.voice, &little, &song, stop);
     if stop.load(Ordering::Relaxed) {
         return Err(T::Failed);
     }
@@ -943,7 +975,7 @@ mod tests {
             t if (10.0..13.0).contains(&t) => Some((60.0, 3.0)),
             _ => None,
         };
-        let line = pitch::Line { pitch: (0..n).map(|f| part(at(f)).map(|p| p.0)).collect(), level: vec![-20.0; n] };
+        let line = pitch::Line { pitch: (0..n).map(|f| part(at(f)).map(|p| p.0)).collect(), faint: vec![None; n], level: vec![-20.0; n] };
         let odds: Vec<f32> = (0..n).map(|f| part(at(f)).map_or(0.0, |p| p.1)).collect();
         let flux = vec![0.0; n];
         for lyrics in ["", "[00:01.00]Sing it to me now\n[00:10.00]And again once more"] {
@@ -957,6 +989,28 @@ mod tests {
         // without the listening network everything the voice holds is there
         let (m, _) = sung(&line, &flux, &vec![0.0; n], "", 14.0);
         assert!(m.notes.iter().any(|n| n.semitone > 70));
+    }
+
+    #[test]
+    fn a_line_with_next_to_no_notes_takes_what_may_be_one() {
+        let step = pitch::seconds(1, separate::VOICE_RATE);
+        let n = (14.0 / step) as usize;
+        let at = |f: usize| f as f64 * step;
+        // the first line is heard well, the second one hardly, and so is something after it
+        let clear = |t: f64| (1.0..4.0).contains(&t).then_some(60.0);
+        let faint = |t: f64| ((5.0..7.0).contains(&t) || (10.0..12.0).contains(&t)).then_some(64.0);
+        let line = pitch::Line {
+            pitch: (0..n).map(|f| clear(at(f))).collect(),
+            faint: (0..n).map(|f| clear(at(f)).or(faint(at(f)))).collect(),
+            level: vec![-20.0; n],
+        };
+        let odds: Vec<f32> = (0..n).map(|f| if clear(at(f)).is_some() { 3.0 } else { 0.0 }).collect();
+        let (m, lines) = sung(&line, &vec![0.0; n], &odds, "[00:01.00]Sing it to me now\n[00:05.00]And again once more\n[00:07.50]", 14.0);
+        assert_eq!(lines.len(), 2);
+        let heights: Vec<i32> = m.notes.iter().map(|n| n.semitone).collect();
+        assert_eq!(heights, [60, 64], "{:?}", m.notes);
+        assert!((m.notes[1].start - 5.0).abs() < 0.1 && (m.notes[1].end - 7.0).abs() < 0.1, "{:?}", m.notes);
+        assert!((m.sung(2.0, 6.0) - 3.0).abs() < 0.1 && m.sung(8.0, 14.0) == 0.0, "{}", m.sung(2.0, 6.0));
     }
 
     #[test]

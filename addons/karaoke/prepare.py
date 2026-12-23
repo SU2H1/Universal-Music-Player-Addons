@@ -9,6 +9,9 @@
                      guitar: as the player's own repository has them (one byte each), and from
                      Google's file those of the three sounds the add-on asks for, both checked by
                      SHA-256.
+* data/heights.bin   the weights of SwiftF0 (Lars Nieradzik, MIT licence), which hear how high the
+                     singer sings, also where several voices sing together: from its package on
+                     PyPI, checked by SHA-256.
 * data/readings.bin  the readings of Japanese words for the small kana above the kanji: the
                      IPA dictionary (mecab-ipadic, NAIST licence), checked by SHA-256.
 
@@ -23,6 +26,7 @@ import sys
 import tarfile
 import time
 import urllib.request
+import zipfile
 import zlib
 
 HERE = os.path.dirname(os.path.abspath(__file__))
@@ -44,6 +48,14 @@ SOUNDS_SHA = "13c3308955bbfaef262f175ac9c40e47b134573a93984f009220dd7cc12a1744"
 # and the sounds: Singing, Musical instrument, Song
 SOUNDS_AT, SOUNDS_BIAS_AT, SOUNDS_ALL = 13157944, 15294008, 521
 SOUNDS = (24, 133, 261)
+
+HEIGHTS_URL = "https://files.pythonhosted.org/packages/07/21/ac6c76119a776e4281da61e22828f992bb2e34b74edfcd3987dca97a6180/swift_f0-0.3.0-py3-none-any.whl"
+HEIGHTS_SHA = "d7240c7c94b1d3e8f0e0cd2701b79be89a0f23a19cd5f944895a6518ecad72f3"
+# the weights and the bias of each convolution in that file, in the order src/heights.rs reads
+# them in, and the bands of its three spectra (where each weight is, the weights)
+HEIGHTS_LAYERS = ((353, 354), (357, 358), (361, 362), (366, 367), (370, 371), (375, 376), (379, 380), (384, 385), (388, 389),
+                  (393, 394), (397, 398), (402, 403), (406, 407), (413, 414), (417, 418), (425, 426), (430, 431), (434, 435))
+HEIGHTS_BANDS = ((123, 124), (241, 242), (342, 343))
 
 
 def fetch(url, name):
@@ -179,6 +191,25 @@ def ear():
     return b"".join(out)
 
 
+def heights():
+    data = fetch(HEIGHTS_URL, "swift_f0.whl")
+    check(data, HEIGHTS_SHA, "the pitch network")
+    t = tensors(memoryview(zipfile.ZipFile(io.BytesIO(data)).read("swift_f0/model.onnx")))
+    out = [b"UMPKHGT1"]
+    for places, weights in HEIGHTS_BANDS:
+        bands = [[] for _ in range(128)]
+        for at, weight in zip(struct.iter_unpack("<i", t[f"v{places}"]), struct.iter_unpack("4s", t[f"v{weights}"])):
+            bands[at[0] % 128].append((at[0] // 128, weight[0]))
+        for band in bands:
+            band.sort()
+            if [b[0] for b in band] != list(range(band[0][0], band[0][0] + len(band))):
+                sys.exit("ERROR: a band of the pitch network has gaps")
+            out.append(struct.pack("<HH", band[0][0], len(band)) + b"".join(b[1] for b in band))
+    for weights, bias in HEIGHTS_LAYERS:
+        out += [t[f"v{weights}"], t[f"v{bias}"]]
+    return b"".join(out)
+
+
 # ----------------------------------------------------------------- the dictionary ---
 def hiragana(s):
     return "".join(chr(ord(c) - 0x60) if "ァ" <= c <= "ヶ" else c for c in s)
@@ -244,7 +275,7 @@ def readings():
 
 def main():
     os.makedirs(DATA, exist_ok=True)
-    for name, make in (("model.bin", model), ("ear.bin", ear), ("readings.bin", readings)):
+    for name, make in (("model.bin", model), ("ear.bin", ear), ("heights.bin", heights), ("readings.bin", readings)):
         path = os.path.join(DATA, name)
         if os.path.exists(path):
             print(f"{name} is there already")

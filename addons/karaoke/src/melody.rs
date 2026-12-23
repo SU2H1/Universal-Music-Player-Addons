@@ -33,6 +33,12 @@ pub struct Melody {
 }
 
 impl Melody {
+    /// How many seconds between two moments have a note.
+    pub fn sung(&self, from: f64, to: f64) -> f64 {
+        let first = self.notes.partition_point(|n| n.end <= from);
+        self.notes[first..].iter().take_while(|n| n.start < to).map(|n| n.end.min(to) - n.start.max(from)).sum()
+    }
+
     /// How high the song's singer is at a moment, in Hz (None: between the notes).
     pub fn height(&self, at: f64) -> Option<f32> {
         let n = &self.notes[self.notes.partition_point(|n| n.end <= at)..];

@@ -4,13 +4,14 @@ fn main() {
     println!("cargo:rustc-check-cfg=cfg(karaoke_data)");
     println!("cargo:rerun-if-changed=data/model.bin");
     println!("cargo:rerun-if-changed=data/ear.bin");
+    println!("cargo:rerun-if-changed=data/heights.bin");
     println!("cargo:rerun-if-changed=data/readings.bin");
     println!("cargo:rerun-if-env-changed=UMP_KARAOKE_DATA");
-    let there = ["data/model.bin", "data/ear.bin", "data/readings.bin"].iter().all(|f| std::path::Path::new(f).is_file());
+    let there = ["data/model.bin", "data/ear.bin", "data/heights.bin", "data/readings.bin"].iter().all(|f| std::path::Path::new(f).is_file());
     if there {
         println!("cargo:rustc-cfg=karaoke_data");
     } else if std::env::var("UMP_KARAOKE_DATA").as_deref() == Ok("required") {
-        panic!("data/model.bin, data/ear.bin or data/readings.bin is missing: run prepare.py first");
+        panic!("data/model.bin, data/ear.bin, data/heights.bin or data/readings.bin is missing: run prepare.py first");
     } else {
         println!("cargo:warning=built without its data: run addons/karaoke/prepare.py for the singer's removal and the readings");
     }
