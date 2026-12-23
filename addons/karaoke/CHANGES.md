@@ -4,6 +4,12 @@
 
 **Skip instrumental** jumps over the parts without lyrics. It appears above the bar at the bottom while nobody sings: in the song's beginning and in a solo it goes to four seconds before the next line, so there is time to read it, and after the last line it goes to the score. The score stays the same, since there is nothing to sing in these parts. In a song without synced lyrics it goes by the notes to sing. It is not shown where it would save less than three seconds.
 
+A bar turns gold only where your line is on it, and only that part counts in the score. Since 1.3.0 a short part sung right lit up the whole bar, even past the yellow line, and a voice almost a semitone off still counted. Now your line has to lie on the bar (about half a semitone to each side), gold never runs ahead of the song, and the parts you missed stay grey. Nine tenths of a note are enough for all of its points, since a voice takes a moment to arrive. Scores are therefore lower than in 1.3.0 for the same singing.
+
+The words no longer fill with colour late inside a line. A singer often holds the last sound of a line, and the words before it were spread over that time as well; now the last word gets it. In 28 songs with measured word times, the words came 0.15 seconds late in the middle and are now within 0.03. A single word can still be early or late, since the times inside a line are estimated. Word times in the .lrc file are used as they are.
+
+**Keep the voice natural** holds the sound of the original singer's voice when you change the key, so it no longer gets thin in a higher key or dark in a lower one; only the melody moves. It is on at first. Its switch appears above **Key** while the key is changed and the original singer is heard, and it is in the add-on's settings.
+
 It needs Universal Music Player 2.47.0 or later.
 
 ## 1.3.0

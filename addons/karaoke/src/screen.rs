@@ -5,7 +5,7 @@
 use ump_addon::json::{obj, Value};
 
 use crate::melody::{Melody, Note};
-use crate::score::{off, section, Judged, Sung, Technique, SECTIONS, TECHNIQUES};
+use crate::score::{calm, hits, off, section, Judged, Sung, Technique, SECTIONS, TECHNIQUES};
 use crate::text::{text, T};
 use crate::words::Line;
 
@@ -16,7 +16,6 @@ pub const WHITE: &str = "#ffffff";
 pub const SOFT: &str = "#ffffffb0";
 const PANEL: &str = "#0b1020b8";
 pub const GOOD: &str = "#ffd84a";
-const POOR: &str = "#ff6a4d";
 const VOICE: &str = "#7df3ff";
 const NOW: &str = "#ffe14d";
 /// The lyrics: before and after they are sung.
@@ -159,22 +158,24 @@ impl Paint {
             self.path(&[(x + 6.0, ly), (x + w - 6.0, ly)], "#ffffff1c", 1.0);
         }
         let thick = (row * 1.25).clamp(5.0, h * 0.075);
-        for (i, n) in &notes {
+        for (_, n) in &notes {
             let (a, b) = (x_of(n.start.max(page.0)), x_of(n.end.min(page.1)));
             let r = (a, y_of(n.semitone as f64) - thick / 2.0, (b - a - 1.5).max(3.0), thick);
-            let hit = judged.notes.get(*i).copied().flatten();
             self.rect(r, thick / 2.0, "#ffffff30");
-            if let Some(hit) = hit {
-                // (a note sung right in part lights up whole, at once)
-                let done = if hit >= 1.0 { r.2 } else { ((now - late - n.start) / n.length()).clamp(0.0, 1.0) * r.2 };
-                let color = match hit {
-                    h if h >= 0.55 => GOOD,
-                    h if h > 0.05 => POOR,
-                    _ => "#8f97a8a0",
-                };
-                self.rect((r.0, r.1, done, r.3), thick / 2.0, color);
+            // gold where the voice was on the note, never further than the song has come
+            let reached = now - late;
+            let begun = reached > n.start;
+            if begun {
+                let done = ((reached - n.start) / n.length()).min(1.0) * r.2;
+                self.rect((r.0, r.1, done, r.3), thick / 2.0, "#8f97a8a0");
+                for (a, b) in hits(n, melody.tuning, sung, late) {
+                    let (a, b) = (x_of(a.max(page.0)).max(r.0), x_of(b.min(reached).min(page.1)).min(r.0 + r.2));
+                    if b > a {
+                        self.rect((a, r.1, b - a, r.3), (thick / 2.0).min((b - a) / 2.0), GOOD);
+                    }
+                }
             }
-            self.frame(r, thick / 2.0, if hit.is_some() { "#ffffff70" } else { "#ffffffd0" }, 1.2);
+            self.frame(r, thick / 2.0, if begun { "#ffffff70" } else { "#ffffffd0" }, 1.2);
         }
         // the voice, in the octave of the notes it is sung to
         let from = sung.partition_point(|v| v.at - late < page.0);
@@ -454,39 +455,6 @@ pub fn pages(melody: &Melody, lines: &[Line]) -> Vec<(f64, f64)> {
     out
 }
 
-/// How far to each side `calm()` looks: about one whole tremble of a voice.
-const CALM_S: f64 = 0.1;
-
-/// The sung line as it is drawn, (time, semitone): without the trembling and the small
-/// waves of a voice, but still stepping from note to note.  The score hears the line itself.
-fn calm(line: &[(f64, f64)]) -> Vec<(f64, f64)> {
-    let around = |l: &[(f64, f64)], at: f64| (l.partition_point(|p| p.0 < at - CALM_S), l.partition_point(|p| p.0 <= at + CALM_S));
-    // the middle height keeps the steps between notes sharp...
-    let mut heights = vec![];
-    let middle: Vec<(f64, f64)> = line
-        .iter()
-        .map(|p| {
-            let (a, b) = around(line, p.0);
-            heights.clear();
-            heights.extend(line[a..b].iter().map(|p| p.1));
-            let half = heights.len() / 2;
-            (p.0, *heights.select_nth_unstable_by(half, f64::total_cmp).1)
-        })
-        .collect();
-    // ... and a mean that counts the nearest most rounds what is left
-    middle
-        .iter()
-        .map(|p| {
-            let (a, b) = around(&middle, p.0);
-            let (sum, all) = middle[a..b].iter().fold((0.0, 0.0), |(sum, all), q| {
-                let weight = 1.0 - (q.0 - p.0).abs() / (CALM_S * 1.1);
-                (sum + q.1 * weight, all + weight)
-            });
-            (p.0, sum / all)
-        })
-        .collect()
-}
-
 /// The page to show at a moment: the one being sung, or the next one shortly before it.
 pub fn page(pages: &[(f64, f64)], now: f64) -> Option<(f64, f64)> {
     let i = pages.partition_point(|p| p.0 <= now);
@@ -541,33 +509,6 @@ mod tests {
         let n = [Note { start: 5.0, end: 6.0, semitone: 60 }, Note { start: 30.0, end: 31.0, semitone: 60 }];
         assert_eq!([5.5, 6.5, 32.0].map(|t| skip(&[], &n, t, 60.0)), [None, Some(Skip::To(26.0)), Some(Skip::End)]);
         assert_eq!(skip(&[], &[], 6.0, 60.0), None);
-    }
-
-    #[test]
-    fn the_sung_line_is_drawn_without_its_trembling() {
-        const STEP: f64 = 0.0116;
-        let tau = std::f64::consts::TAU;
-        // a second each on 60 and 64 with vibrato and a little roughness
-        let line: Vec<(f64, f64)> = (0..172)
-            .map(|i| {
-                let at = i as f64 * STEP;
-                let rough = if i % 3 == 0 { 0.15 } else { -0.05 };
-                (at, if at < 1.0 { 60.0 } else { 64.0 } + 0.6 * (at * 5.5 * tau).sin() + rough)
-            })
-            .collect();
-        let drawn = calm(&line);
-        assert_eq!(drawn.iter().map(|p| p.0).collect::<Vec<_>>(), line.iter().map(|p| p.0).collect::<Vec<_>>());
-        for (at, height) in &drawn {
-            let note = if *at < 1.0 { 60.0 } else { 64.0 };
-            // (both ends of the line and the step itself aside)
-            if (0.15..0.85).contains(at) || (1.15..1.85).contains(at) {
-                assert!((height - note).abs() < 0.2, "{height} at {at}");
-            }
-        }
-        // a short note between two others still shows
-        let short: Vec<(f64, f64)> = (0..86).map(|i| (i as f64 * STEP, if (43..60).contains(&i) { 65.0 } else { 62.0 })).collect();
-        assert!(calm(&short).iter().map(|p| p.1).fold(0.0, f64::max) > 64.5);
-        assert_eq!(calm(&[]), []);
     }
 
     #[test]

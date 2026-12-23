@@ -31,6 +31,8 @@ pub enum T {
     Play,
     Pause,
     Position,
+    Natural,
+    NaturalHelp,
     KeyKeep,
     Setup,
     Close,
@@ -84,6 +86,11 @@ pub fn text(ja: bool, t: T) -> &'static str {
             ("How loud your own voice comes out of the speakers, in percent (0: not at all). Use headphones, or it may howl.", "自分の声をスピーカーから出す音量（%、0で出さない）。ハウリングを防ぐためヘッドホンで使ってください。")
         }
         T::Key => ("Key", "キー"),
+        T::Natural => ("Keep the voice natural", "歌手の声質を保つ"),
+        T::NaturalHelp => (
+            "In another key, the original singer keeps the sound of their voice, and only the melody moves. Off: the voice gets thinner or deeper with the key.",
+            "キーを変えても、原曲の歌手の声質はそのままで、音の高さだけが動きます。オフにすると、声質もキーと一緒に細くなったり太くなったりします。",
+        ),
         T::KeyDown => ("Key down", "キーを下げる"),
         T::KeyUp => ("Key up", "キーを上げる"),
         T::Background => ("Background", "背景"),

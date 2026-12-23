@@ -173,12 +173,15 @@ struct Shared {
     /// the singer's loudness (0 to 1, f32 bits) and the key
     level: AtomicU32,
     key: AtomicI32,
+    /// the singer keeps the colour of their voice in another key
+    natural: AtomicBool,
     /// the rate of the sound that plays
     rate: AtomicU32,
 }
 
 struct Settings {
     vocals: f32,
+    natural: bool,
     microphone: String,
     myself: f32,
     background: String,
@@ -188,12 +191,14 @@ impl Settings {
     fn read(v: Option<&Value>) -> Settings {
         let number = |k: &str, d: f64| v.and_then(|v| v.get(k)).and_then(Value::as_f64).unwrap_or(d).clamp(0.0, 100.0) as f32;
         let words = |k: &str| v.map(|v| v.str_of(k).trim().to_string()).unwrap_or_default();
-        Settings { vocals: number("vocals", 0.0), microphone: words("microphone"), myself: number("myself", 0.0), background: words("background") }
+        let natural = v.and_then(|v| v.get("natural")).and_then(Value::as_bool).unwrap_or(true);
+        Settings { vocals: number("vocals", 0.0), natural, microphone: words("microphone"), myself: number("myself", 0.0), background: words("background") }
     }
 
     fn json(&self) -> Value {
         obj(vec![
             ("vocals", (self.vocals as f64).into()),
+            ("natural", self.natural.into()),
             ("microphone", self.microphone.clone().into()),
             ("myself", (self.myself as f64).into()),
             ("background", self.background.clone().into()),
@@ -262,6 +267,7 @@ impl Karaoke {
             sung: Mutex::default(),
             level: AtomicU32::new(0f32.to_bits()),
             key: AtomicI32::new(0),
+            natural: AtomicBool::new(true),
             rate: AtomicU32::new(0),
         };
         Karaoke {
@@ -540,6 +546,7 @@ impl Karaoke {
                 key: self.shared.key.load(Ordering::Relaxed),
                 keys: KEYS,
                 vocals: self.settings.vocals,
+                natural: self.settings.natural,
             });
             // (not before the player has begun the song)
             if !self.anew && self.chosen.is_none() && self.skip(position).is_some() {
@@ -681,6 +688,12 @@ impl Karaoke {
                 self.ask("restart_sound", vec![]);
                 self.save();
             }
+            "natural" => {
+                self.settings.natural = !self.settings.natural;
+                self.apply();
+                self.ask("restart_sound", vec![]);
+                self.save();
+            }
             "down" => turn(key - 1),
             "up" => turn(key + 1),
             "keep" => turn(0),
@@ -774,6 +787,7 @@ impl Karaoke {
 
     fn apply(&self) {
         self.shared.level.store((self.settings.vocals / 100.0).to_bits(), Ordering::Relaxed);
+        self.shared.natural.store(self.settings.natural, Ordering::Relaxed);
         if let Some(m) = &self.mic {
             m.hear_myself(self.settings.myself / 100.0);
         }
@@ -792,8 +806,10 @@ impl Addon for Karaoke {
     fn info(&self) -> String {
         let setting = |key: &str, label: T, kind: &str, help: T| {
             let mut v = vec![("key", key.into()), ("label", text(false, label).into()), ("kind", kind.into()), ("help", text(false, help).into())];
-            if kind == "number" {
-                v.extend([("default", 0.0.into()), ("min", 0.0.into()), ("max", 100.0.into())]);
+            match kind {
+                "number" => v.extend([("default", 0.0.into()), ("min", 0.0.into()), ("max", 100.0.into())]),
+                "toggle" => v.push(("default", true.into())),
+                _ => {}
             }
             obj(v)
         };
@@ -809,6 +825,7 @@ impl Addon for Karaoke {
                 "settings",
                 Value::Arr(vec![
                     setting("vocals", T::Vocals, "number", T::VocalsHelp),
+                    setting("natural", T::Natural, "toggle", T::NaturalHelp),
                     setting("microphone", T::Microphone, "text", T::MicrophoneHelp),
                     setting("myself", T::Myself, "number", T::MyselfHelp),
                     setting("background", T::Background, "text", T::BackgroundHelp),
@@ -882,6 +899,8 @@ impl Addon for Karaoke {
             voice: song.as_ref().map(|s| (&s.mask, second)),
             level: f32::from_bits(self.shared.level.load(Ordering::Relaxed)),
             key: self.shared.key.load(Ordering::Relaxed),
+            // (between the notes: about as high as people sing)
+            natural: self.shared.natural.load(Ordering::Relaxed).then(|| song.as_ref().and_then(|s| s.melody.height(second)).unwrap_or(260.0)),
         };
         sound.run(x, wish);
         self.follows = (path, second + (x.len() / channels.max(1)) as f64 / rate.max(1) as f64);
