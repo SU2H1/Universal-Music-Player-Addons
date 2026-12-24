@@ -1,5 +1,20 @@
 # Karaoke
 
+## 1.5.1
+
+**The judging is gentler.** A note now counts when your voice is within about 0.85 of a semitone of it, before 0.6, and seven tenths of a note are enough for all of its points, before nine tenths. When you begin a note may differ a little more, too. The bars are a little thicker, so your line still touches a bar exactly where it counts, and a bar still turns gold only where you sing it. A trained singer who recorded five songs a second time now gets 88 % of the notes and a score of 89; before, it was 77 % and 81. Singing on one note throughout still scores about 16, and the wrong song about 12.
+
+**The bars follow the melody more calmly.** A short slide into a note or a turn inside one is no bar of its own any more; it belongs to the note beside it. Where wind chimes, a guitar or another sound is louder than the singer for a moment, the bars stay with the singer: in 28 songs, short stray bars far above or below the melody are down from 170 to 61. A song that does not agree with itself on a tuning no longer moves all bars by a part of a semitone.
+
+**The beginning of a song.**
+
+- A song that begins with singing is counted in: its first notes and words show, 3, 2, 1, and then it plays. Press play to begin at once.
+- When the lyrics file has a line up to about two and a half seconds late, its first words and bars are no longer lost: the line is looked for from where the singer begins the phrase.
+- Lines that only say who wrote the song (作詞：…, Written by …) are not shown as words to sing.
+- The delay of your microphone is known sooner, so the first lines are judged with it.
+
+It needs Universal Music Player 2.50.0 or later.
+
 ## 1.5.0
 
 **The lyrics fill with colour when the words are sung.** Until now the add-on knew only when a line begins and laid its words over the time the singer is heard, so a word could fill with colour half a second late or early. It now looks for each word in the singer's voice with a small network made for speech (Whisper by OpenAI), which gets the words from the lyrics file and only says when each one is sung. In 28 songs in English, French, German and Spanish with measured word times, 90 of 100 words now begin within 0.2 seconds of the singer; before it was 57. In Japanese singing it is 81 of 100 sounds, before 36. A line whose time in the file is early or late now begins where its first word is sung. Word times in the .lrc file are used as they are, and the file is not changed. Everything stays on your computer. Preparing a song takes about half as long again.

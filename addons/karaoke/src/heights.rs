@@ -31,6 +31,14 @@ const SUNG: std::ops::RangeInclusive<f32> = 64.0..=1102.0;
 const SURE: f32 = 0.3;
 /// ... and that there may be one, in a line that has next to none otherwise.
 const FAINT: f32 = 0.1;
+/// The line goes on through what sounds for a moment beside the voice (wind chimes, a guitar):
+/// from one moment to the next it may move by `FREE` semitones, and each semitone more costs
+/// `LEAP`, up to `FAR`; what another height is less likely counts up to `WRONG`.  (84 excerpts:
+/// right 83.1 % of the time without it and 84.3 % with it, with a quarter of the leaps.)
+const FREE: f32 = 1.1;
+const LEAP: f32 = 8.0;
+const FAR: f32 = 40.0;
+const WRONG: f32 = 12.0;
 /// The moments worked out together, and those before and after them that they depend on.
 const PIECE: usize = 256;
 const AROUND: usize = 11;
@@ -233,11 +241,18 @@ impl Heights {
         (0..moments).map(|t| (heights.moment(t).to_vec(), any.x[t])).collect()
     }
 
-    /// The heights of `x` (at `RATE`), as semitones; empty when stopped.
+    /// The heights of the voice in `x` (at `RATE`), as semitones; empty when stopped.
     pub fn track(&self, x: &[f32], stop: &AtomicBool) -> Track {
+        let heard = self.hear_all(x, stop);
+        path(&heard).into_iter().zip(&heard).map(|(step, (likely, sure))| (height(likely, step), *sure)).collect()
+    }
+
+    /// For each moment of `x` how likely each height is, and how sure it is (0 to 1) that there
+    /// is one; empty when stopped.
+    fn hear_all(&self, x: &[f32], stop: &AtomicBool) -> Vec<(Vec<f32>, f32)> {
         let moments = x.len() / HOP;
         let threads = std::thread::available_parallelism().map(|n| n.get()).unwrap_or(2).saturating_sub(1).clamp(1, 6);
-        let mut out: Track = vec![(0.0, 0.0); moments];
+        let mut out: Vec<(Vec<f32>, f32)> = vec![(vec![], 0.0); moments];
         let pieces = std::sync::Mutex::new(out.chunks_mut(PIECE).enumerate().collect::<Vec<_>>());
         std::thread::scope(|s| {
             for _ in 0..threads {
@@ -249,8 +264,8 @@ impl Heights {
                     let (from, to) = (i * PIECE, i * PIECE + piece.len());
                     let first = from.saturating_sub(AROUND);
                     let heard = self.hear(self.spectra(x, first, (to + AROUND).min(moments)));
-                    for (p, (heights, any)) in piece.iter_mut().zip(&heard[from - first..]) {
-                        *p = (height(heights), 1.0 / (1.0 + (-any).exp()));
+                    for (p, (heights, any)) in piece.iter_mut().zip(heard.into_iter().skip(from - first)) {
+                        *p = (heights, 1.0 / (1.0 + (-any).exp()));
                     }
                 });
             }
@@ -283,17 +298,55 @@ pub fn line(voice: &[f32], track: &Track) -> Line {
     Line { pitch, faint, level }
 }
 
-/// The height among the likely ones of a moment: between the steps, by how likely those next to
-/// the likeliest are.
-fn height(likely: &[f32]) -> f32 {
-    let hz = |step: usize| LOWEST * (HIGHEST / LOWEST).powf(step as f32 / (STEPS - 1) as f32);
+/// The height of a step, in Hz.
+fn hz(step: usize) -> f32 {
+    LOWEST * (HIGHEST / LOWEST).powf(step as f32 / (STEPS - 1) as f32)
+}
+
+/// The steps that the line goes through: the likeliest way through all moments, where a leap has
+/// to be worth it (Viterbi).  Each moment has how likely each step is, and how sure it is that
+/// there is a height.
+fn path(heard: &[(Vec<f32>, f32)]) -> Vec<usize> {
     let sung: Vec<usize> = (0..STEPS).filter(|s| SUNG.contains(&hz(*s))).collect();
-    let best = sung.into_iter().max_by(|a, b| likely[*a].total_cmp(&likely[*b])).unwrap_or(0);
-    let near = best.saturating_sub(1)..(best + 2).min(STEPS);
+    let (low, count) = (sung[0], sung.len());
+    let apart = semitone(hz(1)) - semitone(hz(0));
+    let cost: Vec<f32> = (0..count).map(|d| ((d as f32 * apart - FREE).max(0.0) * LEAP).min(FAR)).collect();
+    let mut from = vec![0u8; heard.len() * count];
+    let (mut before, mut now) = (vec![0.0f32; count], vec![0.0f32; count]);
+    for ((likely, sure), from) in heard.iter().zip(from.chunks_exact_mut(count)) {
+        let likely = &likely[low..low + count];
+        let most = likely.iter().copied().fold(f32::MIN, f32::max);
+        let counts = (sure / SURE).min(1.0);
+        for (s, (now, from)) in now.iter_mut().zip(from).enumerate() {
+            let mut best = (f32::MIN, 0);
+            for (b, v) in before.iter().enumerate() {
+                let v = v - cost[b.abs_diff(s)];
+                if v > best.0 {
+                    best = (v, b);
+                }
+            }
+            *now = best.0 + (likely[s] - most).max(-WRONG) * counts;
+            *from = best.1 as u8;
+        }
+        let top = now.iter().copied().fold(f32::MIN, f32::max);
+        now.iter_mut().for_each(|v| *v -= top);
+        std::mem::swap(&mut before, &mut now);
+    }
+    let mut at = (0..count).max_by(|a, b| before[*a].total_cmp(&before[*b])).unwrap_or(0);
+    let mut steps = vec![0; heard.len()];
+    for (step, from) in steps.iter_mut().zip(from.chunks_exact(count)).rev() {
+        *step = low + at;
+        at = from[at] as usize;
+    }
+    steps
+}
+
+/// The height at a step of a moment: between the steps, by how likely those next to it are.
+fn height(likely: &[f32], step: usize) -> f32 {
     let (mut sum, mut all) = (0.0, 0.0);
-    for step in near {
-        let w = (likely[step] - likely[best]).exp();
-        sum += w * semitone(hz(step));
+    for near in step.saturating_sub(1)..(step + 2).min(STEPS) {
+        let w = (likely[near] - likely[step]).exp();
+        sum += w * semitone(hz(near));
         all += w;
     }
     sum / all
@@ -331,7 +384,10 @@ mod tests {
                 (sung * 0.06 + 0.004 * (noise as f64 / (1u64 << 31) as f64 - 0.5)) as f32
             })
             .collect();
-        let track = network().track(&x, &AtomicBool::new(false));
+        // (of three voices at once it takes the likeliest at each moment, `track()` stays with one)
+        let likeliest = |likely: &[f32]| (0..STEPS).max_by(|a, b| likely[*a].total_cmp(&likely[*b])).unwrap();
+        let heard = network().hear_all(&x, &AtomicBool::new(false));
+        let track: Track = heard.iter().map(|(likely, sure)| (height(likely, likeliest(likely)), *sure)).collect();
         assert_eq!(track.len(), 187);
         for (at, height, sure) in [(20, 55.785, 0.931), (40, 57.519, 0.9023), (55, 55.748, 0.9509), (75, 64.423, 0.6767), (90, 64.282, 0.7976), (115, 64.756, 0.6631)] {
             assert!((track[at].0 - height).abs() < 0.02 && (track[at].1 - sure).abs() < 0.005, "{at}: {:?} for {height} {sure}", track[at]);
@@ -339,6 +395,25 @@ mod tests {
         // (the sudden end of the sound is a click)
         assert!(track[130..180].iter().all(|t| t.1 < FAINT), "{:?}", &track[130..180]);
         assert!(network().track(&x, &AtomicBool::new(true)).is_empty());
+    }
+
+    /// A held voice with a chime over it for a moment, then a leap that stays.
+    #[test]
+    fn the_line_stays_with_the_voice() {
+        let step = |note: f32| (0..STEPS).min_by(|a, b| (semitone(hz(*a)) - note).abs().total_cmp(&(semitone(hz(*b)) - note).abs())).unwrap();
+        let (held, chime, next) = (step(69.0), step(82.0), step(76.0));
+        let moment = |voice: usize, over: Option<usize>| {
+            let mut likely = vec![-15.0f32; STEPS];
+            likely[voice] = 0.0;
+            if let Some(over) = over {
+                likely[over] = 3.0;
+            }
+            (likely, 0.9)
+        };
+        let heard: Vec<_> = (0..100).map(|t| moment(if t < 60 { held } else { next }, (30..36).contains(&t).then_some(chime))).collect();
+        let steps = path(&heard);
+        assert!(steps[..60].iter().all(|s| *s == held) && steps[60..].iter().all(|s| *s == next), "{steps:?}");
+        assert!(path(&[]).is_empty());
     }
 
     #[test]
