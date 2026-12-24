@@ -12,13 +12,18 @@
 * data/heights.bin   the weights of SwiftF0 (Lars Nieradzik, MIT licence), which hear how high the
                      singer sings, also where several voices sing together: from its package on
                      PyPI, checked by SHA-256.
+* data/speech.bin    the weights of Whisper (OpenAI, MIT licence), its "base" size, which tell when
+                     each word of the lyrics is sung: a byte or half of one each, and the pieces of text it
+                     reads, from OpenAI's files on Hugging Face, checked by SHA-256.
 * data/readings.bin  the readings of Japanese words for the small kana above the kanji: the
                      IPA dictionary (mecab-ipadic, NAIST licence), checked by SHA-256.
 
 All are made the same way every time, so the add-on's file can be built again.
 """
+import array
 import hashlib
 import io
+import json
 import os
 import re
 import struct
@@ -56,6 +61,12 @@ HEIGHTS_SHA = "d7240c7c94b1d3e8f0e0cd2701b79be89a0f23a19cd5f944895a6518ecad72f3"
 HEIGHTS_LAYERS = ((353, 354), (357, 358), (361, 362), (366, 367), (370, 371), (375, 376), (379, 380), (384, 385), (388, 389),
                   (393, 394), (397, 398), (402, 403), (406, 407), (413, 414), (417, 418), (425, 426), (430, 431), (434, 435))
 HEIGHTS_BANDS = ((123, 124), (241, 242), (342, 343))
+
+SPEECH_URL = "https://huggingface.co/openai/whisper-base/resolve/e37978b90ca9030d5170a5c07aadb050351a65bb/"
+SPEECH_SHA = "07cadb9f25677c8d50df603e66a98fbd842cce45047139baeb16e6219a1e807b"
+SPEECH_WORDS_SHA = "8f680bba319e01a653d2e8a5dbc17a9157179e0576e6ce74ce0c06356c6e24f9"
+# its layers for the sound and those for the words that are needed, numbers and pieces of text
+SPEECH_HEARS, SPEECH_READS, SPEECH_DEEP, SPEECH_TEXT = 6, 5, 512, 50257
 
 
 def fetch(url, name):
@@ -210,6 +221,81 @@ def heights():
     return b"".join(out)
 
 
+def bytes_of(numbers, columns):
+    """Weights in one byte each: the scale of each row of `columns`, then the rows."""
+    scales, rows = array.array("f"), []
+    for i in range(0, len(numbers), columns):
+        row = numbers[i:i + columns]
+        most = max(max(row), -min(row)) or 1.0
+        by = 127 / most
+        scales.append(most / 127)
+        rows.append(bytes([int(v * by + 128.5) for v in row]))
+    return scales.tobytes() + b"".join(rows)
+
+
+def halves_of(numbers, columns):
+    """... in half a byte each, two in a byte: a scale for each `columns` of them, then all."""
+    scales, rows = array.array("f"), []
+    for i in range(0, len(numbers), columns):
+        row = numbers[i:i + columns]
+        most = max(max(row), -min(row)) or 1.0
+        by = 7 / most
+        scales.append(most / 7)
+        q = [int(v * by + 8.5) for v in row]
+        rows.append(bytes([a | b << 4 for a, b in zip(q[::2], q[1::2])]))
+    return scales.tobytes() + b"".join(rows)
+
+
+def speech():
+    data = fetch(SPEECH_URL + "model.safetensors", "whisper.safetensors")
+    check(data, SPEECH_SHA, "the speech network")
+    words = fetch(SPEECH_URL + "vocab.json", "whisper.json")
+    check(words, SPEECH_WORDS_SHA, "the speech network's words")
+    size, = struct.unpack("<Q", data[:8])
+    places = json.loads(data[8:8 + size])
+
+    def numbers(name):
+        a, b = places[f"model.{name}"]["data_offsets"]
+        return array.array("f", data[8 + size + a:8 + size + b])
+
+    def norm(name):
+        return numbers(name + ".weight").tobytes() + numbers(name + ".bias").tobytes()
+
+    def dense(name, columns, bias=True):
+        return bytes_of(numbers(name + ".weight"), columns) + (numbers(name + ".bias").tobytes() if bias else b"")
+
+    def attention(name, whole=True):
+        out = dense(name + ".q_proj", SPEECH_DEEP) + dense(name + ".k_proj", SPEECH_DEEP, False)
+        return out + (dense(name + ".v_proj", SPEECH_DEEP) + dense(name + ".out_proj", SPEECH_DEEP) if whole else b"")
+
+    def rest(name):
+        return norm(name + ".final_layer_norm") + dense(name + ".fc1", SPEECH_DEEP) + dense(name + ".fc2", 4 * SPEECH_DEEP)
+
+    # the order src/speech.rs reads them in
+    out = [b"UMPKSPE1", dense("encoder.conv1", 3 * 80), dense("encoder.conv2", 3 * SPEECH_DEEP)]
+    for i in range(SPEECH_HEARS):
+        name = f"encoder.layers.{i}"
+        out += [norm(name + ".self_attn_layer_norm"), attention(name + ".self_attn"), rest(name)]
+    out.append(norm("encoder.layer_norm"))
+    out += [halves_of(numbers("decoder.embed_tokens.weight"), 32), bytes_of(numbers("decoder.embed_positions.weight"), SPEECH_DEEP)]
+    for i in range(SPEECH_READS):
+        name, whole = f"decoder.layers.{i}", i + 1 < SPEECH_READS
+        out += [norm(name + ".self_attn_layer_norm"), attention(name + ".self_attn"),
+                norm(name + ".encoder_attn_layer_norm"), attention(name + ".encoder_attn", whole)]
+        if whole:
+            # (of the last layer only where it looks counts)
+            out.append(rest(name))
+    # the words: that file writes each byte as a letter of its own
+    plain = [*range(33, 127), *range(161, 173), *range(174, 256)]
+    letters = {chr(b): b for b in plain}
+    letters.update({chr(256 + i): b for i, b in enumerate(b for b in range(256) if b not in plain)})
+    pieces = [b""] * SPEECH_TEXT
+    for word, i in json.loads(words).items():
+        if i < SPEECH_TEXT:
+            pieces[i] = bytes(letters[c] for c in word)
+    return b"".join(out) + bytes(len(p) for p in pieces) + b"".join(pieces)
+
+
 # ----------------------------------------------------------------- the dictionary ---
 def hiragana(s):
     return "".join(chr(ord(c) - 0x60) if "ァ" <= c <= "ヶ" else c for c in s)
@@ -275,7 +361,7 @@ def readings():
 
 def main():
     os.makedirs(DATA, exist_ok=True)
-    for name, make in (("model.bin", model), ("ear.bin", ear), ("heights.bin", heights), ("readings.bin", readings)):
+    for name, make in (("model.bin", model), ("ear.bin", ear), ("heights.bin", heights), ("speech.bin", speech), ("readings.bin", readings)):
         path = os.path.join(DATA, name)
         if os.path.exists(path):
             print(f"{name} is there already")

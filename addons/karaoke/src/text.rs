@@ -11,6 +11,8 @@ pub enum T {
     Microphone,
     MicrophoneHelp,
     SystemMic,
+    Output,
+    SystemOutput,
     Myself,
     MyselfHelp,
     Key,
@@ -82,6 +84,8 @@ pub fn text(ja: bool, t: T) -> &'static str {
         T::Microphone => ("Microphone", "マイク"),
         T::MicrophoneHelp => ("The microphone's name; empty: the one the computer uses.", "マイクの名前。空欄ならコンピューターの既定のマイク。"),
         T::SystemMic => ("The computer's own", "既定のマイク"),
+        T::Output => ("Output", "出力"),
+        T::SystemOutput => ("The computer's own", "既定の出力"),
         T::Myself => ("My voice", "自分の声"),
         T::MyselfHelp => {
             ("How loud your own voice comes out of the speakers, in percent (0: not at all). Use headphones, or it may howl.", "自分の声をスピーカーから出す音量（%、0で出さない）。ハウリングを防ぐためヘッドホンで使ってください。")
@@ -110,7 +114,7 @@ pub fn text(ja: bool, t: T) -> &'static str {
         T::Pause => ("Pause", "一時停止"),
         T::Position => ("Position in the song", "曲の再生位置"),
         T::KeyKeep => ("The song's own key", "元のキーに戻す"),
-        T::Setup => ("Mic and background", "マイク・背景"),
+        T::Setup => ("Audio and background", "入力・出力・背景"),
         T::Close => ("Close", "閉じる"),
         T::MyselfHint => ("How loud you hear yourself. Use headphones, or it may howl.", "自分の声が聞こえる音量です。ハウリングを防ぐためヘッドホンで使ってください。"),
         T::MyselfNot => (

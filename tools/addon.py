@@ -35,7 +35,7 @@ REPOSITORY = "SU2H1/Universal-Music-Player-Addons"
 INDEX = ROOT / "index.json"
 API_VERSION = 1
 # what the player's add-on browser takes (rust/crates/core/src/addonindex.rs and addons.rs)
-MAX_FILE_BYTES = 64 << 20
+MAX_FILE_BYTES = 192 << 20
 ID = re.compile(r"[a-z0-9][a-z0-9._-]{0,63}")
 VERSION = re.compile(r"\d+(\.\d+){1,2}")
 PLATFORMS = {"windows-x64": ("", ".dll"), "macos-arm64": ("lib", ".dylib"),
@@ -188,7 +188,7 @@ def collect(platform, out, target, loadable=None):
         check_system(built, platform)
         size = built.stat().st_size
         if size > MAX_FILE_BYTES:
-            raise Problem(f"addons/{addon['name']}: {size} bytes is more than the 64 MB the player downloads.")
+            raise Problem(f"addons/{addon['name']}: {size} bytes is more than the 192 MB the player downloads.")
         copy = out / file_name(addon, platform)
         shutil.copyfile(built, copy)
         copy.with_name(copy.name + ".json").write_text(json.dumps(info, ensure_ascii=False), encoding="utf-8")

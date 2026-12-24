@@ -1,7 +1,7 @@
 [package]
 name = "ump-addon-karaoke"
 description = "Karaoke, an add-on for Universal Music Player: takes the singer out of a song, shows its lyrics and notes, and scores your singing."
-version = "1.4.1"
+version = "1.5.0"
 edition.workspace = true
 license.workspace = true
 repository.workspace = true
@@ -9,7 +9,7 @@ rust-version.workspace = true
 publish = false
 
 [package.metadata.addon]
-player = "2.47.0"   # the first version with a screen that is all the add-on's own
+player = "2.50.0"   # the first version that tells its outputs and takes files of this size
 
 [lib]
 name = "ump_karaoke"

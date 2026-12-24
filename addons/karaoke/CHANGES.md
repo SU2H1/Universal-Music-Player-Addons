@@ -1,5 +1,13 @@
 # Karaoke
 
+## 1.5.0
+
+**The lyrics fill with colour when the words are sung.** Until now the add-on knew only when a line begins and laid its words over the time the singer is heard, so a word could fill with colour half a second late or early. It now looks for each word in the singer's voice with a small network made for speech (Whisper by OpenAI), which gets the words from the lyrics file and only says when each one is sung. In 28 songs in English, French, German and Spanish with measured word times, 90 of 100 words now begin within 0.2 seconds of the singer; before it was 57. In Japanese singing it is 81 of 100 sounds, before 36. A line whose time in the file is early or late now begins where its first word is sung. Word times in the .lrc file are used as they are, and the file is not changed. Everything stays on your computer. Preparing a song takes about half as long again.
+
+**Audio and background** (before: Mic and background) now has the microphones on the left and the outputs on the right, so you can change where you sing into and where the sound comes out while a song plays. The output is the player's own setting (**Settings → Playback → Output device**), so the music stays on it when you leave the karaoke screen, and **My voice** comes out of the same speakers or headphones as the music. An ASIO output cannot take your voice as well; it then comes out of the computer's own output.
+
+It needs Universal Music Player 2.50.0 or later, and its file is larger than before (about 106 MB instead of 49 MB), because the network is inside it.
+
 ## 1.4.1
 
 Bars no longer go missing where several voices sing. In a chorus, with a doubled voice, or with a guitar left in the singer's part, the add-on found no single pitch, so whole lines had next to no bars to sing. It now reads the pitch with a small network made for singing (SwiftF0). In 28 songs in four languages, 245 of 1,222 sung lines had next to no bars; now it is 25. The bars are as accurate as before, and guitars get no more of them. A line that would still have next to none is looked at again with less doubt; in such lines about one bar in five is off, so a hoarse or shouted line can show a wrong note.

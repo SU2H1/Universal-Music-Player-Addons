@@ -1,8 +1,9 @@
 //! The lyrics on the screen: the lines of an .lrc file with their readings, each cut into
 //! pieces that have a time of their own, so they fill with colour as they are sung.  Word
-//! times in the file (`<01:02.34>`) are used where there are any; otherwise a line's pieces
-//! are laid over the time its voice is heard, at the beginnings of sounds near where each
-//! piece should be.  That is an estimate, not a recording of when each word is sung.
+//! times in the file (`<01:02.34>`) are used where there are any; otherwise each word is
+//! looked for in the voice (`speech.rs`), and a line's pieces are laid over the time its voice
+//! is heard: where their words were found, and else at the beginnings of sounds near where
+//! each piece should be.
 //! Lines whose times are wrong in the file are put right first (`align.rs`).
 
 use crate::align::{self, Timed};
@@ -154,6 +155,39 @@ fn split(run: &Run) -> Vec<Beat> {
     out
 }
 
+/// When the parts of a line were heard: how many characters of the line come before each, and
+/// its second.
+pub type Said = Vec<(usize, f64)>;
+/// Listens for the words of some lines (from when to when, and the text of each), as
+/// `speech.rs` does; one answer for each, empty where nothing is known.
+pub type Listen<'a> = dyn Fn(&[(f64, f64, String)]) -> Vec<Said> + 'a;
+
+/// When each beat of a line begins by what was heard: the second of the part it is in, a little
+/// later when it is not the part's beginning.
+fn said_at(beats: &[Beat], said: &Said) -> Vec<Option<f64>> {
+    let mut before = 0;
+    beats
+        .iter()
+        .map(|b| {
+            let at = before;
+            before += b.text.chars().count();
+            let i = said.partition_point(|s| s.0 <= at).checked_sub(1)?;
+            let (from, start) = said[i];
+            Some(match said.get(i + 1) {
+                Some((to, end)) if at > from => start + (end - start) * (at - from) as f64 / (to - from) as f64,
+                None if at > from => return None,
+                _ => start,
+            })
+        })
+        .collect()
+}
+
+/// How near a piece stays to the second its word was heard at: so many seconds away costs half
+/// of what a clear beginning of a sound gives.
+const NEAR: f64 = 0.1;
+/// A line begins where its first word was heard when that is so many seconds from the file's time.
+const OFF: f64 = 0.25;
+
 /// The voice of a song as the timing needs it.
 struct Voice<'a>(&'a Melody);
 
@@ -174,6 +208,13 @@ impl Voice<'_> {
         best.max_by(|a, b| a.1.total_cmp(&b.1)).filter(|b| b.1 > 0.0).map_or(at, |b| b.0)
     }
 
+    /// The first moment from this one on at which the voice is heard (not within a second: this
+    /// one).
+    fn next(&self, at: f64) -> f64 {
+        let (a, b) = (self.frame(at), self.frame(at + 1.0));
+        (a..b).find(|f| self.0.active[*f]).map_or(at, |f| if f == a { at } else { f as f64 * self.0.step })
+    }
+
     /// The last moment the voice is heard in a stretch (its beginning when it never is).
     fn ends(&self, from: f64, to: f64) -> f64 {
         let (a, b) = (self.frame(from), self.frame(to));
@@ -185,8 +226,8 @@ impl Voice<'_> {
     }
 
     /// Lays the beats over a stretch of the voice: the ends of all but the last.  `pace`: how
-    /// long a beat usually is in this song.
-    fn lay(&self, beats: &[Beat], from: f64, to: f64, pace: f64) -> Vec<f64> {
+    /// long a beat usually is in this song; `said`: when each beat was heard, where that is known.
+    fn lay(&self, beats: &[Beat], from: f64, to: f64, pace: f64, said: &[Option<f64>]) -> Vec<f64> {
         let all: f64 = beats.iter().map(|b| b.weight).sum();
         let even = |beats: &[Beat]| {
             let mut sum = 0.0;
@@ -213,6 +254,7 @@ impl Voice<'_> {
         let mean = time[n - 1] / all;
         let usual = pace / self.0.step;
         let beat = if mean > usual { (mean * usual).sqrt() } else { mean };
+        let near = NEAR / self.0.step;
         // the cheapest boundaries: each piece about as long as its beats, each at a beginning
         let mut cost = vec![f64::MAX; n];
         cost[0] = 0.0;
@@ -220,6 +262,7 @@ impl Voice<'_> {
         for (k, p) in beats.iter().enumerate() {
             let want = (p.weight * beat).max(1.0);
             let last = k + 1 == beats.len();
+            let next = said.get(k + 1).copied().flatten().map(|t| (t - from) / self.0.step);
             let mut now = vec![f64::MAX; n];
             let mut back = vec![0u32; n];
             for (i, c) in cost.iter().enumerate().filter(|c| *c.1 < f64::MAX) {
@@ -231,7 +274,7 @@ impl Voice<'_> {
                 }
                 for j in i + 1..n {
                     let long = time[j] - time[i];
-                    if long > want * 4.0 && !last {
+                    if long > want * 4.0 && !last && next.is_none() {
                         break;
                     }
                     if last && j + 1 != n {
@@ -240,7 +283,8 @@ impl Voice<'_> {
                     let off = (long / want).max(0.05).ln();
                     let weight = if last && off > 0.0 { 0.02 } else { 0.4 };
                     let gain = if last { 0.0 } else { self.0.onset.get(a + j).copied().unwrap_or(0.0) as f64 };
-                    let v = c + off * off * weight * p.weight.sqrt() - gain * 1.4;
+                    let far = next.map_or(0.0, |t| (1.0 + ((j as f64 - t) / near).powi(2)).ln());
+                    let v = c + off * off * weight * p.weight.sqrt() - gain * 1.4 + far;
                     if v < now[j] {
                         (now[j], back[j]) = (v, i as u32);
                     }
@@ -269,7 +313,7 @@ impl Voice<'_> {
 
 /// The lyrics' lines with their times: `melody` is the voice they are sung with, `heard`
 /// whether the singer is heard at all, for each of its steps.
-pub fn lines(lrc: &str, dictionary: Option<&Dictionary>, melody: &Melody, heard: &[bool], length: f64) -> Vec<Line> {
+pub fn lines(lrc: &str, dictionary: Option<&Dictionary>, melody: &Melody, heard: &[bool], length: f64, listen: Option<&Listen>) -> Vec<Line> {
     let voice = Voice(melody);
     let mut file = stamped(lrc);
     // Japanese readings only where the song is in Japanese: kana in its lyrics
@@ -317,6 +361,12 @@ pub fn lines(lrc: &str, dictionary: Option<&Dictionary>, melody: &Melody, heard:
         parts: Vec<(f64, Vec<Beat>)>,
         weight: f64,
     }
+    impl Draft {
+        /// The latest it can end: a line is not longer than its words need.
+        fn most(&self, pace: f64) -> f64 {
+            self.limit.min(self.start + self.weight * pace * 2.2 + 1.5)
+        }
+    }
     let mut drafts: Vec<Draft> = vec![];
     for (i, l) in file.iter().enumerate() {
         let text: String = l.parts.iter().map(|p| p.1.as_str()).collect();
@@ -328,27 +378,47 @@ pub fn lines(lrc: &str, dictionary: Option<&Dictionary>, melody: &Melody, heard:
         let weight = parts.iter().flat_map(|p| &p.1).map(|b| b.weight).sum::<f64>().max(1.0);
         drafts.push(Draft { start: l.at, limit, parts, weight });
     }
+    // puts a line's beginning at another second; the line before ends there
+    let begin = |drafts: &mut [Draft], i: usize, at: f64| {
+        let old = drafts[i].start;
+        drafts[i].start = at.min(drafts[i].limit - 0.2).max(0.0);
+        if let Some(b) = i.checked_sub(1).and_then(|b| drafts.get_mut(b)).filter(|b| (b.limit - old).abs() < 0.01) {
+            b.limit = at.max(b.start + 0.2);
+        }
+    };
     for i in 0..drafts.len() {
         if drafts[i].parts.len() == 1 {
-            let s = voice.begins(drafts[i].start);
-            let old = drafts[i].start;
-            drafts[i].start = s.min(drafts[i].limit - 0.2).max(0.0);
-            // the line before ends where this one begins
-            if let Some(b) = i.checked_sub(1).and_then(|b| drafts.get_mut(b)).filter(|b| (b.limit - old).abs() < 0.01) {
-                b.limit = s.max(b.start + 0.2);
-            }
+            let at = voice.begins(drafts[i].start);
+            begin(&mut drafts, i, at);
         }
     }
     // how long a beat usually is here (most lines hold their last sound, so `usual` is a little
-    // less than the middle): a line is not longer than its words need
+    // less than the middle)
     let mut paces: Vec<f64> = drafts.iter().map(|d| voice.heard(d.start, d.limit) / d.weight).filter(|p| *p > 0.03).collect();
     paces.sort_by(f64::total_cmp);
     let of = |share: f64| paces.get((paces.len() as f64 * share) as usize).copied().unwrap_or(0.25);
     let (pace, usual) = (of(0.5), of(0.35));
+    // the lines without word times of their own are listened to
+    let (known, asked): (Vec<usize>, Vec<_>) = (0..drafts.len()).filter(|i| drafts[*i].parts.len() == 1).map(|i| {
+        let d = &drafts[i];
+        (i, (d.start, d.most(pace), d.parts[0].1.iter().map(|b| b.text.as_str()).collect::<String>()))
+    }).unzip();
+    let mut said = vec![Said::new(); drafts.len()];
+    if let Some(listen) = listen {
+        for (i, s) in known.into_iter().zip(listen(&asked)) {
+            // (the file's time is the better one when both are about the same)
+            let first = s.first().filter(|f| f.0 == 0).map(|f| voice.next(f.1));
+            if let Some(at) = first.filter(|t| (t - drafts[i].start).abs() > OFF) {
+                begin(&mut drafts, i, at);
+            }
+            said[i] = s;
+        }
+    }
     drafts
         .into_iter()
-        .map(|d| {
-            let most = d.limit.min(d.start + d.weight * pace * 2.2 + 1.5);
+        .zip(said)
+        .map(|(d, said)| {
+            let most = d.most(pace);
             let mut end = voice.ends(d.start, most);
             if end < d.start + 0.3 {
                 end = most.min(d.start + d.weight * pace);
@@ -358,7 +428,7 @@ pub fn lines(lrc: &str, dictionary: Option<&Dictionary>, melody: &Melody, heard:
             for (i, (at, beats)) in d.parts.iter().enumerate() {
                 let from = if d.parts.len() == 1 { d.start } else { *at };
                 let to = d.parts.get(i + 1).map_or(end.max(from + 0.15), |p| p.0.max(from));
-                let ends = voice.lay(beats, from, to, usual);
+                let ends = voice.lay(beats, from, to, usual, &said_at(beats, &said));
                 let mut start = from;
                 for (k, b) in beats.iter().enumerate() {
                     let e = ends.get(k).copied().unwrap_or(to);
@@ -410,7 +480,7 @@ mod tests {
     fn pieces_begin_where_sounds_begin() {
         // "さくら": the second beat is long; the line's time in the file is a little early
         let m = voice(&[1.1, 1.4, 2.2], 2.6, 6.0);
-        let l = lines("[00:01.00]さくら\n[00:05.00]", None, &m, &[], 6.0);
+        let l = lines("[00:01.00]さくら\n[00:05.00]", None, &m, &[], 6.0, None);
         assert_eq!(l.len(), 1);
         let p: Vec<_> = l[0].pieces.iter().map(|p| (p.text.as_str(), (p.start * 10.0).round() / 10.0)).collect();
         assert_eq!(p, [("さ", 1.1), ("く", 1.4), ("ら", 2.2)]);
@@ -420,9 +490,42 @@ mod tests {
     #[test]
     fn word_times_of_the_file_are_kept() {
         let m = voice(&[1.0], 3.0, 6.0);
-        let l = lines("[00:01.00]<00:01.00>Hello <00:02.00>there<00:02.50>", None, &m, &[], 6.0);
+        let l = lines("[00:01.00]<00:01.00>Hello <00:02.00>there<00:02.50>", None, &m, &[], 6.0, None);
         let p: Vec<_> = l[0].pieces.iter().map(|p| (p.text.as_str(), p.start, p.end)).collect();
         assert_eq!(p, [("Hello ", 1.0, 2.0), ("there", 2.0, 2.5)]);
+    }
+
+    #[test]
+    fn words_begin_where_they_were_heard() {
+        // a voice without a break, so only listening tells the words apart; the second line's
+        // time in the file is 0.8 seconds early
+        let m = voice(&[1.0], 9.0, 10.0);
+        let lrc = "[00:01.00]Hello my friend\n[00:05.00]Good night\n[00:09.00]<00:09.00>Bye <00:09.40>now";
+        let heard = |asked: &[(f64, f64, String)]| {
+            let texts: Vec<&str> = asked.iter().map(|a| a.2.as_str()).collect();
+            // (a line with word times of its own is not asked for)
+            assert_eq!(texts, ["Hello my friend", "Good night"]);
+            assert!(asked.iter().all(|a| a.0 < a.1));
+            vec![vec![(0, 1.05), (6, 3.0), (9, 3.4)], vec![(0, 5.8), (5, 7.0)]]
+        };
+        let l = lines(lrc, None, &m, &[], 10.0, Some(&heard));
+        let at = |l: &Line, word: &str| l.pieces.iter().find(|p| p.text.starts_with(word)).map(|p| p.start).unwrap();
+        for (line, word, t) in [(0, "Hello", 1.0), (0, "my", 3.0), (0, "friend", 3.4), (1, "Good", 5.8), (1, "night", 7.0), (2, "Bye", 9.0), (2, "now", 9.4)] {
+            assert!((at(&l[line], word) - t).abs() < 0.06, "{word}: {:?}", l[line].pieces);
+        }
+        assert!(l.windows(2).all(|w| w[0].end <= w[1].start + 1e-9), "{l:?}");
+        // where nothing was heard the words are laid out as before
+        let nothing = |asked: &[(f64, f64, String)]| vec![vec![]; asked.len()];
+        assert_eq!(lines(lrc, None, &m, &[], 10.0, Some(&nothing)), lines(lrc, None, &m, &[], 10.0, None));
+    }
+
+    #[test]
+    fn a_beat_inside_a_word_has_its_share_of_it() {
+        let beats: Vec<Beat> = ["さ", "く", "ら", "の"].iter().map(|t| Beat { text: t.to_string(), ruby: String::new(), weight: 1.0 }).collect();
+        let at = said_at(&beats, &vec![(0, 1.0), (3, 2.5)]);
+        assert_eq!(at, [Some(1.0), Some(1.5), Some(2.0), Some(2.5)]);
+        // (after the beginning of the last word nothing is known, nor before the first)
+        assert_eq!(said_at(&beats, &vec![(1, 1.0)]), [None, Some(1.0), None, None]);
     }
 
     #[cfg(karaoke_data)]
@@ -430,13 +533,13 @@ mod tests {
     fn a_japanese_line_has_readings_and_keeps_its_text() {
         let d = Dictionary::read(crate::READINGS).expect("the readings");
         let m = voice(&[1.0], 5.0, 8.0);
-        let l = lines("[00:01.00]「きっと、桜」 が咲く Baby!", Some(&d), &m, &[], 8.0);
+        let l = lines("[00:01.00]「きっと、桜」 が咲く Baby!", Some(&d), &m, &[], 8.0, None);
         let text: String = l[0].pieces.iter().map(|p| p.text.as_str()).collect();
         assert_eq!(text, "「きっと、桜」 が咲く Baby!");
         assert!(l[0].pieces.iter().any(|p| p.text == "桜" && p.ruby == "さくら"), "{:?}", l[0].pieces);
         assert!(l[0].pieces.windows(2).all(|w| w[0].end <= w[1].start + 1e-9 && w[0].start <= w[0].end));
         // Chinese lyrics get no Japanese readings
-        let l = lines("[00:01.00]我的天空", Some(&d), &m, &[], 8.0);
+        let l = lines("[00:01.00]我的天空", Some(&d), &m, &[], 8.0, None);
         assert!(l[0].pieces.iter().all(|p| p.ruby.is_empty()));
     }
 }

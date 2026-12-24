@@ -4,8 +4,8 @@
 //! * `wave`, `net`, `separate`: the song's sound and the network that finds the voice in it;
 //! * `ear`, `singer`: whether it is the singer who is heard in it, or a guitar;
 //! * `pitch`, `melody`: the notes to sing, read from that voice; `readings`, `words`: the lyrics
-//!   with furigana and a time for each piece;
-//!   (`align`: wrong times in the lyrics put right);
+//!   with furigana and a time for each piece (`align`: wrong times in the lyrics put right;
+//!   `speech`: when each word is heard);
 //! * `sound`: what is heard; `mic`, `score`: what is sung, and how well;
 //! * `screen`, `look`, `text`: what is shown (Karaoke is the whole screen: the player draws no
 //!   bar and no list of its own); this file ties them to the player (`Karaoke`).
@@ -27,6 +27,7 @@ pub mod screen;
 pub mod separate;
 pub mod singer;
 pub mod sound;
+pub mod speech;
 pub mod text;
 pub mod wave;
 pub mod words;
@@ -53,6 +54,7 @@ use score::{Judged, Sung};
 use screen::{Paint, Skip};
 use separate::Mask;
 use sound::{Sound, Wish};
+use speech::Speech;
 use text::{text, T};
 use words::Line;
 
@@ -64,6 +66,8 @@ static READINGS: &[u8] = include_bytes!("../data/readings.bin");
 static EAR: &[u8] = include_bytes!("../data/ear.bin");
 #[cfg(karaoke_data)]
 static HEIGHTS: &[u8] = include_bytes!("../data/heights.bin");
+#[cfg(karaoke_data)]
+static SPEECH: &[u8] = include_bytes!("../data/speech.bin");
 #[cfg(not(karaoke_data))]
 static MODEL: &[u8] = &[];
 #[cfg(not(karaoke_data))]
@@ -72,6 +76,8 @@ static READINGS: &[u8] = &[];
 static EAR: &[u8] = &[];
 #[cfg(not(karaoke_data))]
 static HEIGHTS: &[u8] = &[];
+#[cfg(not(karaoke_data))]
+static SPEECH: &[u8] = &[];
 
 const KEYS: i32 = 6;
 
@@ -88,6 +94,11 @@ fn listener() -> Option<&'static Ear> {
 fn heights() -> Option<&'static Heights> {
     static H: OnceLock<Option<Heights>> = OnceLock::new();
     H.get_or_init(|| Heights::read(HEIGHTS)).as_ref()
+}
+
+fn reader() -> Option<&'static Speech> {
+    static S: OnceLock<Option<Speech>> = OnceLock::new();
+    S.get_or_init(|| Speech::read(SPEECH)).as_ref()
 }
 
 fn dictionary() -> Option<&'static Dictionary> {
@@ -113,27 +124,29 @@ const POOR: f64 = 0.4;
 
 /// The notes to sing and the lyrics' lines, from the voice's `line`: only what the singer
 /// sings, not the instruments the voice still holds (`odds` of `singer.rs`).
-fn sung(line: &pitch::Line, flux: &[f32], odds: &[f32], lyrics: &str, length: f64) -> (Melody, Vec<Line>) {
+fn sung(line: &pitch::Line, flux: &[f32], odds: &[f32], lyrics: &str, length: f64, listen: Option<&words::Listen>) -> (Melody, Vec<Line>) {
     let read = |more: &dyn Fn(f64) -> f32, allowed: &dyn Fn(f64) -> bool, faint: &dyn Fn(f64) -> bool| {
         let sings = singer::sings(odds, more);
         let at = |f| pitch::seconds(f, separate::VOICE_RATE);
         let pitch = (0..sings.len()).map(|f| if faint(at(f)) { line.faint[f] } else { line.pitch[f] }.filter(|_| sings[f])).collect();
         (melody::read(&pitch::Line { pitch, faint: vec![], level: line.level.clone() }, flux, separate::VOICE_RATE, allowed), sings)
     };
-    let lines_of = |(all, sings): &(Melody, Vec<bool>)| {
-        words::lines(lyrics, dictionary(), all, &singer::heard(line, sings), length)
+    let lines_of = |(all, sings): &(Melody, Vec<bool>), listen| {
+        words::lines(lyrics, dictionary(), all, &singer::heard(line, sings), length, listen)
     };
     // the words first: they say where the singer is to be heard, and only what is sung in a
     // line is a note to sing (not the choirs and shouts between the lines)
     let mut all = read(&|_| 0.0, &|_| true, &|_| false);
-    let mut lines = lines_of(&all);
+    let mut lines = lines_of(&all, None);
     // a voice that does not sound like most (a synthetic one, a whisper) is known by where the
     // lines begin; without lyrics, by there being next to nothing else
     let begins: Vec<f64> = lines.iter().map(|l| l.start).collect();
     let unlike = singer::unlike(odds, &begins);
     if unlike > 0.0 {
         all = read(&|_| unlike, &|_| true, &|_| false);
-        lines = lines_of(&all);
+    }
+    if unlike > 0.0 || listen.is_some() {
+        lines = lines_of(&all, listen);
     }
     if lines.is_empty() {
         return (all.0, lines);
@@ -167,8 +180,8 @@ pub fn prepare(ffmpeg: &str, path: &str, lyrics: &str, stop: &AtomicBool, progre
     if length > wave::LONGEST_S {
         return Err(T::TooLong);
     }
-    progress(0.1);
-    let parts = separate::separate(net, &x, stop, &|p| progress(0.1 + 0.68 * p)).ok_or(T::Failed)?;
+    progress(0.07);
+    let parts = separate::separate(net, &x, stop, &|p| progress(0.07 + 0.33 * p)).ok_or(T::Failed)?;
     let song = singer::small(&x);
     drop(x);
     let little = singer::small_voice(&parts.voice);
@@ -177,13 +190,14 @@ pub fn prepare(ffmpeg: &str, path: &str, lyrics: &str, stop: &AtomicBool, progre
         None => pitch::track(&parts.voice, separate::VOICE_RATE),
     };
     let flux = melody::flux(&parts.voice);
-    progress(0.84);
+    progress(0.53);
     let odds = singer::odds(listener(), &line, &parts.voice, &little, &song, stop);
     if stop.load(Ordering::Relaxed) {
         return Err(T::Failed);
     }
-    progress(0.96);
-    let (melody, lines) = sung(&line, &flux, &odds, lyrics, length);
+    progress(0.65);
+    let listen = reader().map(|r| |lines: &[(f64, f64, String)]| r.words(&little, lines, stop, &|p| progress(0.65 + 0.35 * p)));
+    let (melody, lines) = sung(&line, &flux, &odds, lyrics, length, listen.as_ref().map(|l| l as &words::Listen));
     let pages = screen::pages(&melody, &lines);
     Ok(Song { mask: parts.mask, melody, lines, pages })
 }
@@ -209,6 +223,17 @@ struct Shared {
     natural: AtomicBool,
     /// the rate of the sound that plays
     rate: AtomicU32,
+    devices: Mutex<Devices>,
+}
+
+/// The computer's microphones and outputs, as they were listed last.
+#[derive(Clone, Default)]
+struct Devices {
+    microphones: Vec<String>,
+    /// the player's outputs and the one it uses ("": the computer's own choice); None: not
+    /// told yet
+    outputs: Option<Vec<String>>,
+    output: String,
 }
 
 struct Settings {
@@ -281,7 +306,6 @@ pub struct Karaoke {
     /// the result is on the screen
     finished: bool,
     mic: Option<Mic>,
-    mics: Vec<String>,
     late: f64,
     judged: Judged,
     judged_at: Option<Instant>,
@@ -301,6 +325,7 @@ impl Karaoke {
             key: AtomicI32::new(0),
             natural: AtomicBool::new(true),
             rate: AtomicU32::new(0),
+            devices: Mutex::default(),
         };
         Karaoke {
             host,
@@ -328,7 +353,6 @@ impl Karaoke {
             anew: false,
             finished: false,
             mic: None,
-            mics: vec![],
             late: 0.0,
             judged: Judged::default(),
             judged_at: None,
@@ -363,9 +387,25 @@ impl Karaoke {
         self.ask("play_song", vec![("path", path.into()), ("position", 0.0.into())]);
     }
 
+    /// Lists the microphones and the outputs, on a thread of its own: it can take a moment.
+    fn list_devices(&self) {
+        let (shared, host) = (self.shared.clone(), self.host);
+        let before = lock(&shared.devices).output.clone();
+        let _ = std::thread::Builder::new().name("karaoke-devices".into()).spawn(move || {
+            let microphones = mic::names();
+            let told = host.call(r#"{"call":"sound_outputs"}"#).and_then(|a| parse(&a));
+            let outputs = told.as_ref().and_then(|t| t.get("outputs")).map(|o| o.as_array().iter().filter_map(Value::as_str).filter(|n| !n.is_empty()).map(String::from).collect());
+            let mut d = lock(&shared.devices);
+            // (one chosen here meanwhile stays)
+            let output = if d.output == before { told.map(|t| t.str_of("output").to_string()).unwrap_or_default() } else { d.output.clone() };
+            *d = Devices { microphones, outputs, output };
+        });
+    }
+
     fn listen(&mut self) {
         let shared = self.shared.clone();
-        self.mic = Some(Mic::open(&self.settings.microphone, self.settings.myself / 100.0, move |when, h| {
+        let output = lock(&shared.devices).output.clone();
+        self.mic = Some(Mic::open(&self.settings.microphone, &output, self.settings.myself / 100.0, move |when, h| {
             let Some(at) = lock(&shared.clock).song(when) else { return };
             let key = shared.key.load(Ordering::Relaxed) as f32;
             hear(&mut lock(&shared.sung), Sung { at, pitch: h.pitch.map(|p| p - key), level: h.level });
@@ -379,7 +419,7 @@ impl Karaoke {
         }
         self.on = on;
         if on {
-            self.mics = mic::names();
+            self.list_devices();
             self.listen();
         } else {
             self.mic = None;
@@ -532,6 +572,9 @@ impl Karaoke {
         };
         let singing = matches!(is, Is::Ready(_)) && self.begun && playing && !self.finished;
         *lock(&self.shared.clock) = Clock { at: now, when: Instant::now(), runs: singing };
+        if let Some(mic) = &self.mic {
+            mic.speak_through(&lock(&self.shared.devices).output);
+        }
         let (top, height) = look::middle(w, h);
         p.within(top, height);
         let mut steers = false;
@@ -585,8 +628,10 @@ impl Karaoke {
                 p.skipping();
             }
             if self.setup {
-                let microphones = self.microphones();
-                p.setup(&Setup { microphones: &microphones, microphone: &self.settings.microphone, myself: self.settings.myself, mute: self.mic.as_ref().is_some_and(|m| m.mute()), background: &self.settings.background });
+                let (microphones, outputs) = (self.microphones(), self.outputs());
+                let d = lock(&self.shared.devices);
+                let outputs = outputs.as_deref().map(|all| (all, d.output.as_str()));
+                p.setup(&Setup { microphones: &microphones, microphone: &self.settings.microphone, outputs, myself: self.settings.myself, mute: self.mic.as_ref().is_some_and(|m| m.mute()), background: &self.settings.background });
             }
         }
         self.show(p, if self.finished { 0.5 } else { 0.3 }, true, vec![])
@@ -602,11 +647,13 @@ impl Karaoke {
 
     /// The microphones there are, with the one chosen even while it is not connected.
     fn microphones(&self) -> Vec<String> {
-        let mut all = self.mics.clone();
-        if !self.settings.microphone.is_empty() && !all.contains(&self.settings.microphone) {
-            all.push(self.settings.microphone.clone());
-        }
-        all
+        with(lock(&self.shared.devices).microphones.clone(), &self.settings.microphone)
+    }
+
+    /// The outputs in the same way (None: not told by the player).
+    fn outputs(&self) -> Option<Vec<String>> {
+        let d = lock(&self.shared.devices);
+        d.outputs.clone().map(|o| with(o, &d.output))
     }
 
     /// The list of songs, to choose the one to sing. `own`: the song on the screen before (none:
@@ -732,7 +779,7 @@ impl Karaoke {
             "setup" => {
                 self.setup = !self.setup;
                 if self.setup {
-                    self.mics = mic::names();
+                    self.list_devices();
                 }
             }
             "setup-close" | "setup-away" => self.setup = false,
@@ -787,15 +834,19 @@ impl Karaoke {
                 }
             }
             k => {
-                let all = self.microphones();
                 // (0: the computer's own)
-                let chosen = k.strip_prefix("mic:").and_then(|n| n.parse::<usize>().ok()).map(|n| n.checked_sub(1).map_or(Some(String::new()), |n| all.get(n).cloned()));
-                if let Some(Some(name)) = chosen.filter(|n| n.as_ref().is_some_and(|n| *n != self.settings.microphone)) {
+                let one = |start: &str, all: &[String]| {
+                    let n = k.strip_prefix(start)?.parse::<usize>().ok()?;
+                    n.checked_sub(1).map_or(Some(String::new()), |n| all.get(n).cloned())
+                };
+                if let Some(name) = one("mic:", &self.microphones()).filter(|n| *n != self.settings.microphone) {
                     self.settings.microphone = name;
                     self.late = 0.0;
                     self.mic = None;
                     self.listen();
                     self.save();
+                } else if let Some(name) = self.outputs().and_then(|all| one("out:", &all)) {
+                    self.send_through(name);
                 }
             }
         }
@@ -817,6 +868,23 @@ impl Karaoke {
         }
     }
 
+    /// The music and the singer's own voice come out of this output from now on.  It is the
+    /// player's setting, not one of the add-on's.
+    fn send_through(&mut self, output: String) {
+        if lock(&self.shared.devices).output == output {
+            return;
+        }
+        let told = self.ask("sound_output", vec![("output", output.as_str().into())]);
+        if told.is_some_and(|t| t.get("ok").and_then(Value::as_bool) == Some(true)) {
+            // (another output is heard sooner or later than the one before)
+            self.late = 0.0;
+            lock(&self.shared.devices).output = output;
+        } else {
+            // it is gone since it was listed
+            self.list_devices();
+        }
+    }
+
     fn apply(&self) {
         self.shared.level.store((self.settings.vocals / 100.0).to_bits(), Ordering::Relaxed);
         self.shared.natural.store(self.settings.natural, Ordering::Relaxed);
@@ -824,6 +892,14 @@ impl Karaoke {
             m.hear_myself(self.settings.myself / 100.0);
         }
     }
+}
+
+/// The names with the one chosen, also while it is not connected.
+fn with(mut all: Vec<String>, chosen: &str) -> Vec<String> {
+    if !chosen.is_empty() && !all.iter().any(|n| n == chosen) {
+        all.push(chosen.to_string());
+    }
+    all
 }
 
 /// Adds a moment to the line: going back in the song forgets what was sung after it.
@@ -979,7 +1055,7 @@ mod tests {
         let odds: Vec<f32> = (0..n).map(|f| part(at(f)).map_or(0.0, |p| p.1)).collect();
         let flux = vec![0.0; n];
         for lyrics in ["", "[00:01.00]Sing it to me now\n[00:10.00]And again once more"] {
-            let (m, lines) = sung(&line, &flux, &odds, lyrics, 14.0);
+            let (m, lines) = sung(&line, &flux, &odds, lyrics, 14.0, None);
             let heights: Vec<i32> = m.notes.iter().map(|n| n.semitone).collect();
             assert_eq!(heights, [60, 62, 60], "{lyrics:?} {:?}", m.notes);
             assert!((m.notes[1].end - 4.0).abs() < 0.1, "{:?}", m.notes);
@@ -987,7 +1063,7 @@ mod tests {
             assert!(lines.first().is_none_or(|l| (l.end - 4.0).abs() < 0.2), "{lines:?}");
         }
         // without the listening network everything the voice holds is there
-        let (m, _) = sung(&line, &flux, &vec![0.0; n], "", 14.0);
+        let (m, _) = sung(&line, &flux, &vec![0.0; n], "", 14.0, None);
         assert!(m.notes.iter().any(|n| n.semitone > 70));
     }
 
@@ -1005,7 +1081,7 @@ mod tests {
             level: vec![-20.0; n],
         };
         let odds: Vec<f32> = (0..n).map(|f| if clear(at(f)).is_some() { 3.0 } else { 0.0 }).collect();
-        let (m, lines) = sung(&line, &vec![0.0; n], &odds, "[00:01.00]Sing it to me now\n[00:05.00]And again once more\n[00:07.50]", 14.0);
+        let (m, lines) = sung(&line, &vec![0.0; n], &odds, "[00:01.00]Sing it to me now\n[00:05.00]And again once more\n[00:07.50]", 14.0, None);
         assert_eq!(lines.len(), 2);
         let heights: Vec<i32> = m.notes.iter().map(|n| n.semitone).collect();
         assert_eq!(heights, [60, 64], "{:?}", m.notes);
@@ -1039,6 +1115,67 @@ mod tests {
     }
 
     /// Sing again on the score: the player still tells the song's end until it plays again.
+    /// A player whose outputs are kept in `ctx`: the names and the one it uses.
+    fn player(outputs: &Mutex<(Vec<&'static str>, String)>) -> ump_addon::UmpHost {
+        use std::ffi::{c_char, c_void, CStr, CString};
+        unsafe extern "C" fn call(ctx: *mut c_void, request: *const c_char) -> *mut c_char {
+            let (outputs, m) = unsafe { (&*(ctx as *const Mutex<(Vec<&str>, String)>), CStr::from_ptr(request).to_str().unwrap()) };
+            let (m, mut o) = (parse(m).unwrap(), lock(outputs));
+            let answer = match m.str_of("call") {
+                "sound_outputs" if !o.0.is_empty() => obj(vec![("outputs", Value::Arr(o.0.iter().map(|n| Value::from(*n)).collect())), ("output", o.1.as_str().into())]),
+                "sound_output" if o.0.contains(&m.str_of("output")) => {
+                    o.1 = m.str_of("output").to_string();
+                    obj(vec![("ok", true.into())])
+                }
+                _ => obj(vec![("error", "unknown".into())]),
+            };
+            CString::new(answer.to_string()).unwrap().into_raw()
+        }
+        unsafe extern "C" fn free(_: *mut c_void, text: *mut c_char) {
+            drop(unsafe { CString::from_raw(text) });
+        }
+        ump_addon::UmpHost { api_version: 1, ctx: outputs as *const _ as *mut c_void, call: Some(call), free_string: Some(free), log: None }
+    }
+
+    #[test]
+    fn the_output_is_chosen_from_the_players() {
+        let outputs = Mutex::new((vec!["", "Speakers", "Headphones"], "Speakers".to_string()));
+        let host = player(&outputs);
+        let mut k = Karaoke::new(unsafe { Host::from_raw(&host) });
+        let press = |k: &mut Karaoke, key: &str| k.input(&parse(&format!(r#"{{"key": "{key}", "value": true}}"#)).unwrap());
+        let listed = |k: &Karaoke, are: fn(&Devices) -> bool| {
+            for _ in 0..500 {
+                let d = lock(&k.shared.devices).clone();
+                if are(&d) {
+                    return d;
+                }
+                std::thread::sleep(Duration::from_millis(20));
+            }
+            panic!("the devices were not listed");
+        };
+        press(&mut k, "setup");
+        let d = listed(&k, |d| d.outputs.is_some());
+        assert_eq!((d.outputs.unwrap(), d.output.as_str()), (vec!["Speakers".to_string(), "Headphones".into()], "Speakers"));
+        press(&mut k, "out:2");
+        assert_eq!((lock(&outputs).1.as_str(), lock(&k.shared.devices).output.as_str()), ("Headphones", "Headphones"));
+        press(&mut k, "out:0");
+        press(&mut k, "out:9");
+        assert_eq!((lock(&outputs).1.as_str(), lock(&k.shared.devices).output.as_str()), ("", ""));
+        // one that is gone since then is not chosen, and the list is made again
+        lock(&outputs).0.pop();
+        press(&mut k, "out:2");
+        let d = listed(&k, |d| d.outputs.as_ref().is_some_and(|o| o.len() == 1));
+        assert_eq!((d.output.as_str(), lock(&outputs).1.as_str()), ("", ""));
+        // a player that does not tell them
+        lock(&outputs).0.clear();
+        k.list_devices();
+        listed(&k, |d| d.outputs.is_none());
+        assert!(k.outputs().is_none());
+        // one that is not connected is shown as well
+        assert_eq!(with(vec!["A".into()], "B"), ["A", "B"]);
+        assert_eq!(with(vec!["A".into()], "A"), ["A"]);
+    }
+
     #[test]
     fn singing_again_after_the_end_begins_the_song() {
         let mut k = Karaoke::new(unsafe { Host::from_raw(std::ptr::null()) });

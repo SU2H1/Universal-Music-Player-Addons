@@ -140,6 +140,8 @@ where
 /// The voice on its way to the speakers.
 struct Echo {
     waiting: Mutex<VecDeque<f32>>,
+    /// the name of the speakers ("": the computer's own choice)
+    output: Mutex<String>,
     /// how loud (f32 bits, 0: not at all)
     volume: AtomicU32,
     /// the speakers are open for it
@@ -153,6 +155,17 @@ struct Echo {
 impl Echo {
     fn wanted(&self) -> bool {
         f32::from_bits(self.volume.load(Ordering::Relaxed)) > 0.0
+    }
+
+    /// The voice comes out of these speakers from now on.
+    fn through(&self, output: &str) {
+        if let Ok(mut o) = self.output.lock() {
+            if *o != output {
+                *o = output.to_string();
+                // (those that are open are closed, the others are tried at once)
+                self.broke.store(true, Ordering::Relaxed);
+            }
+        }
     }
 
     /// What the microphone heard: kept only while it can be played.
@@ -210,7 +223,12 @@ fn usual(output: bool) -> Option<cpal::Device> {
 
 /// Opens the speakers for the singer's own voice (None: not possible, singing goes on without).
 fn speak(echo: Arc<Echo>) -> Option<cpal::Stream> {
-    let device = usual(true)?;
+    let name = echo.output.lock().map(|n| n.clone()).unwrap_or_default();
+    // (an output only the player can open, such as an ASIO driver, is not in this list)
+    let named = (!name.is_empty())
+        .then(|| cpal::default_host().output_devices().ok()?.find(|d| d.description().is_ok_and(|n| n.name() == name)))
+        .flatten();
+    let device = named.or_else(|| usual(true))?;
     let config = device.default_output_config().ok()?;
     fn build<T: SizedSample + FromSample<f32>>(device: &cpal::Device, config: cpal::SupportedStreamConfig, echo: Arc<Echo>) -> Option<cpal::Stream> {
         let channels = config.channels().max(1) as usize;
@@ -270,9 +288,9 @@ pub struct Mic {
 
 impl Mic {
     /// Opens the microphone called `name` ("": the computer's own choice) and gives `heard`
-    /// every frame of its line with the instant it was sung.
-    pub fn open(name: &str, volume: f32, heard: impl FnMut(Instant, Heard) + Send + 'static) -> Mic {
-        let echo = Echo { waiting: Mutex::default(), volume: AtomicU32::new(volume.to_bits()), open: AtomicBool::new(false), broke: AtomicBool::new(false), failed: AtomicBool::new(false) };
+    /// every frame of its line with the instant it was sung.  The voice comes out of `output`.
+    pub fn open(name: &str, output: &str, volume: f32, heard: impl FnMut(Instant, Heard) + Send + 'static) -> Mic {
+        let echo = Echo { waiting: Mutex::default(), output: Mutex::new(output.to_string()), volume: AtomicU32::new(volume.to_bits()), open: AtomicBool::new(false), broke: AtomicBool::new(false), failed: AtomicBool::new(false) };
         let mic = Mic { stop: Arc::default(), trouble: Arc::new(Mutex::new(Trouble::None)), echo: Arc::new(echo) };
         let (stop, echo) = (mic.stop.clone(), mic.echo.clone());
         let _ = std::thread::Builder::new().name("karaoke-voice".into()).spawn(move || echo.run(&stop, || speak(echo.clone())));
@@ -302,6 +320,10 @@ impl Mic {
 
     pub fn hear_myself(&self, volume: f32) {
         self.echo.volume.store(volume.to_bits(), Ordering::Relaxed);
+    }
+
+    pub fn speak_through(&self, output: &str) {
+        self.echo.through(output);
     }
 
     /// The singer wants to hear themselves, but the speakers cannot be opened for it.
@@ -391,7 +413,7 @@ mod tests {
 
     #[test]
     fn speakers_that_do_not_open_leave_the_microphone_alone() {
-        let echo = Echo { waiting: Mutex::default(), volume: AtomicU32::new(0.5f32.to_bits()), open: AtomicBool::new(false), broke: AtomicBool::new(false), failed: AtomicBool::new(false) };
+        let echo = Echo { waiting: Mutex::default(), output: Mutex::default(), volume: AtomicU32::new(0.5f32.to_bits()), open: AtomicBool::new(false), broke: AtomicBool::new(false), failed: AtomicBool::new(false) };
         let (stop, tries, opens) = (AtomicBool::new(false), AtomicU32::new(0), AtomicBool::new(false));
         let soon = |what: &dyn Fn() -> bool| (0..100).any(|_| what() || { std::thread::sleep(Duration::from_millis(20)); false });
         std::thread::scope(|s| {
@@ -417,6 +439,14 @@ mod tests {
             assert!(soon(&|| !echo.failed.load(Ordering::Relaxed)));
             opens.store(true, Ordering::Relaxed);
             echo.volume.store(0.5f32.to_bits(), Ordering::Relaxed);
+            assert!(soon(&|| echo.open.load(Ordering::Relaxed)));
+            // other speakers are opened in place of these, the same ones are left alone
+            let before = tries.load(Ordering::Relaxed);
+            echo.through("");
+            std::thread::sleep(Duration::from_millis(150));
+            assert_eq!(tries.load(Ordering::Relaxed), before);
+            echo.through("Headphones");
+            assert!(soon(&|| tries.load(Ordering::Relaxed) == before + 1));
             assert!(soon(&|| echo.open.load(Ordering::Relaxed)));
             echo.put(&[0.1; 220]);
             assert_eq!(echo.waiting.lock().unwrap().len(), 220);
