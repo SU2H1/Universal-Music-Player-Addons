@@ -54,7 +54,7 @@ Run `cargo test --release` and `cargo build --release`, try the library from `ta
 
 ## Publishing a version
 
-Raise `version` in the add-on's `Cargo.toml` and merge it into `main`. When every build has passed, the workflow publishes a release with the tag `<name>-v<version>` and writes the new version into `index.json`. The files are for Windows x64, macOS on Apple Silicon (12 or newer), and Linux x64 and arm64 (glibc 2.28 or newer), as the player's own packages are. A file can be at most 64 MB. A change without a new version is tested but not published.
+Raise `version` in the add-on's `Cargo.toml` and merge it into `main`. When every build has passed, the workflow publishes a release with the tag `<name>-v<version>` and writes the new version into `index.json`. The files are for Windows x64, macOS on Apple Silicon (12 or newer), and Linux x64 and arm64 (glibc 2.28 or newer), as the player's own packages are. A file can be at most 192 MB, and above 64 MB the add-on needs player 2.50.0 or later, since older players leave it out. A change without a new version is tested but not published.
 
 ## Licence
 

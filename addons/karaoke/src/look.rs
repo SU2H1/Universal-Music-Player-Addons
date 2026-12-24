@@ -12,7 +12,7 @@ const PILL: &str = "#ffffff1f";
 const DARK: &str = "#141830";
 const CARD: &str = "#ffffff14";
 const SHEET: &str = "#10162c";
-/// The most microphones shown without scrolling.
+/// The most devices shown without scrolling.
 const MICS: usize = 4;
 
 /// A song in the list, as the player gives it.
@@ -138,11 +138,13 @@ pub struct Steering {
     pub natural: bool,
 }
 
-/// What the panel for the microphone and the background shows.
+/// What the panel for the microphone, the output and the background shows.
 pub struct Setup<'a> {
     pub microphones: &'a [String],
     /// the one chosen (empty: the computer's own)
     pub microphone: &'a str,
+    /// the player's outputs and the one it uses (None: not told yet)
+    pub outputs: Option<(&'a [String], &'a str)>,
     pub myself: f32,
     /// one's own voice cannot come out of the speakers
     pub mute: bool,
@@ -446,7 +448,7 @@ impl Paint {
         self.slider("vocals", (x + 218.0 * u, half, 108.0 * u, 6.0 * u), b.vocals as f64 / 100.0, WHITE, T::VocalsHelp);
         self.text(x + 338.0 * u, half, 15.0 * u, "left", WHITE, &format!("{:.0}%", b.vocals));
         self.pill("finish", (w - 214.0 * u, y, 186.0 * u, tall), Icon::Flag, T::Finish, true);
-        self.pill("setup", (w - 418.0 * u, y, 194.0 * u, tall), Icon::Mic, T::Setup, false);
+        self.pill("setup", (w - 426.0 * u, y, 202.0 * u, tall), Icon::Mic, T::Setup, false);
     }
 
     /// The button over the bar in a part without lyrics.
@@ -474,15 +476,16 @@ impl Paint {
         }
     }
 
-    /// The panel for the microphone, one's own voice and the background; a click beside it
+    /// The panel for the microphone, the output, one's own voice and the background; a click beside it
     /// closes it.
     pub fn setup(&mut self, b: &Setup) {
         let u = self.whole();
         let (w, h) = self.full;
         self.button("setup-away", (0.0, 0.0, w, h), 0.0, Some("#05070f99"), "");
-        let rows = (b.microphones.len() + 1).min(MICS);
+        let long = |names: Option<&[String]>| names.map_or(1, |n| n.len() + 1);
+        let rows = long(Some(b.microphones)).max(long(b.outputs.map(|o| o.0))).min(MICS);
         let row = 46.0 * u;
-        let (wide, tall) = (640.0 * u, 276.0 * u + rows as f64 * row);
+        let (wide, tall) = (900.0 * u, 276.0 * u + rows as f64 * row);
         let (x, y) = ((w - wide) / 2.0, (h - tall) / 2.0);
         // (a click on the panel itself does nothing)
         self.button("panel", (x, y, wide, tall), 18.0 * u, Some(SHEET), "");
@@ -491,30 +494,19 @@ impl Paint {
         }
         let (left, room) = (x + 28.0 * u, wide - 56.0 * u);
         self.round("setup-close", (x + wide - 58.0 * u, y + 18.0 * u, 36.0 * u), Icon::Cross, T::Close, false);
+        // what goes in on the left, where it comes out on the right
         let mut y = y + 36.0 * u;
+        let half = (room - 28.0 * u) / 2.0;
+        let right = left + half + 28.0 * u;
         self.text(left, y, 20.0 * u, "left", WHITE, self.t(T::Microphone));
+        self.text(right, y, 20.0 * u, "left", WHITE, self.t(T::Output));
         y += 28.0 * u;
-        let outer = std::mem::take(&mut self.shapes);
-        for i in 0..=b.microphones.len() {
-            let name = i.checked_sub(1).map_or("", |i| b.microphones[i].as_str());
-            let on = name == b.microphone;
-            let r = (0.0, i as f64 * row, room - 14.0 * u, row - 6.0 * u);
-            self.button(&format!("mic:{i}"), r, 10.0 * u, Some(if on { "#2f9bff50" } else { CARD }), "");
-            let half = r.1 + r.3 / 2.0;
-            self.circle(20.0 * u, half, 7.0 * u, if on { GOOD } else { "#ffffff30" });
-            self.line((40.0 * u, half, r.2 - 56.0 * u), 16.0 * u, "left", WHITE, if i == 0 { self.t(T::SystemMic) } else { name });
+        let area = (left, y, half, rows as f64 * row);
+        self.names("microphones", "mic", area, row, b.microphones, b.microphone, T::SystemMic);
+        let area = (right, y, half, rows as f64 * row);
+        if let Some((outputs, output)) = b.outputs {
+            self.names("outputs", "out", area, row, outputs, output, T::SystemOutput);
         }
-        let names = std::mem::replace(&mut self.shapes, outer);
-        self.shapes.push(obj(vec![
-            ("kind", s("scroll")),
-            ("key", s("microphones")),
-            ("x", num(left)),
-            ("y", num(y)),
-            ("w", num(room)),
-            ("h", num(rows as f64 * row)),
-            ("long", num((b.microphones.len() + 1) as f64 * row - 6.0 * u)),
-            ("shapes", Value::Arr(names)),
-        ]));
         y += rows as f64 * row + 34.0 * u;
         self.text(left, y, 20.0 * u, "left", WHITE, self.t(T::Myself));
         self.slider("myself", (left + 200.0 * u, y, room - 270.0 * u, 6.0 * u), b.myself as f64 / 100.0, GOOD, T::Myself);
@@ -544,6 +536,32 @@ impl Paint {
             }
             self.text_in(r.0 + r.2 / 2.0, y + 22.0 * u, each - 30.0 * u, 16.0 * u, "center", WHITE, self.t(name));
         }
+    }
+
+    /// A list of devices to choose from, the computer's own choice first.
+    fn names(&mut self, key: &str, each: &str, (x, y, w, h): Area, row: f64, names: &[String], chosen: &str, own: T) {
+        let u = row / 46.0;
+        let outer = std::mem::take(&mut self.shapes);
+        for i in 0..=names.len() {
+            let name = i.checked_sub(1).map_or("", |i| names[i].as_str());
+            let on = name == chosen;
+            let r = (0.0, i as f64 * row, w - 14.0 * u, row - 6.0 * u);
+            self.button(&format!("{each}:{i}"), r, 10.0 * u, Some(if on { "#2f9bff50" } else { CARD }), "");
+            let half = r.1 + r.3 / 2.0;
+            self.circle(20.0 * u, half, 7.0 * u, if on { GOOD } else { "#ffffff30" });
+            self.line((40.0 * u, half, r.2 - 56.0 * u), 16.0 * u, "left", WHITE, if i == 0 { self.t(own) } else { name });
+        }
+        let names_drawn = std::mem::replace(&mut self.shapes, outer);
+        self.shapes.push(obj(vec![
+            ("kind", s("scroll")),
+            ("key", s(key)),
+            ("x", num(x)),
+            ("y", num(y)),
+            ("w", num(w)),
+            ("h", num(h)),
+            ("long", num((names.len() + 1) as f64 * row - 6.0 * u)),
+            ("shapes", Value::Arr(names_drawn)),
+        ]));
     }
 }
 
@@ -586,7 +604,8 @@ mod tests {
                 p.steering(&Steering { playing: true, at: 3.0, duration: 200.0, seeking: None, key: -2, keys: 6, vocals: 100.0, natural: true });
                 p.skipping();
                 p.after(true);
-                p.setup(&Setup { microphones: &mics, microphone: "Microphone 3", myself: 20.0, mute: ja, background: "/v/sea.mp4" });
+                let outputs = Some((&mics[..4], "")).filter(|_| w > 1000.0);
+                p.setup(&Setup { microphones: &mics, microphone: "Microphone 3", outputs, myself: 20.0, mute: ja, background: "/v/sea.mp4" });
                 let mut keys = vec![];
                 for v in &p.shapes {
                     if !matches!(v.str_of("kind"), "button" | "slider" | "field" | "scroll") {
