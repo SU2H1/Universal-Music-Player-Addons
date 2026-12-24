@@ -50,25 +50,27 @@ const LOW: i32 = 36;
 const HIGH: i32 = 90;
 /// The shortest note (seconds).
 const SHORT: f64 = 0.09;
+/// A shorter one may only be the way to the note next to it (seconds).
+const SLIDE: f64 = 0.16;
 
-/// The song's tuning: the offset from whole semitones that most of the line agrees on.
+/// The song's tuning: the offset from whole semitones that most of the line agrees on.  Nearly
+/// all songs are close to 0, so a line that does not agree with itself does not move it far.
 fn tuning(line: &Line) -> f32 {
-    let (mut x, mut y) = (0.0f32, 0.0f32);
-    for w in line.pitch.windows(3) {
-        // (only where the voice rests on a height)
-        if let [Some(a), Some(b), Some(c)] = w {
-            if (a - c).abs() < 0.12 {
-                let r = b * std::f32::consts::TAU;
-                x += r.cos();
-                y += r.sin();
-            }
+    // a seventh of a second within 0.7 semitones: where the voice rests on a height
+    const REST: usize = 13;
+    let (mut x, mut y, mut count) = (0.0f32, 0.0f32, 0.0f32);
+    let mut heights = Vec::with_capacity(REST);
+    for w in line.pitch.windows(REST) {
+        heights.clear();
+        heights.extend(w.iter().flatten());
+        heights.sort_unstable_by(f32::total_cmp);
+        if heights.len() == REST && heights[REST - 1] - heights[0] < 0.7 {
+            let r = heights[REST / 2] * std::f32::consts::TAU;
+            (x, y, count) = (x + r.cos(), y + r.sin(), count + 1.0);
         }
     }
-    if x == 0.0 && y == 0.0 {
-        0.0
-    } else {
-        y.atan2(x) / std::f32::consts::TAU
-    }
+    let doubt = 1.0 - x.hypot(y) / f32::max(count, 1.0);
+    y.atan2(x + 0.4 * count * doubt * doubt) / std::f32::consts::TAU
 }
 
 /// `flux`: how much of the voice's spectrum is new, for each frame of the line.
@@ -155,6 +157,7 @@ pub fn read(line: &Line, flux: &[f32], rate: u32, allowed: impl Fn(f64) -> bool)
             _ => notes.push(note),
         }
     }
+    plain(&mut notes, &onset, step);
     fold(&mut notes);
     let active = path.iter().zip(&line.pitch).map(|(s, p)| *s > 0 || p.is_some()).collect();
     for note in &notes {
@@ -164,6 +167,40 @@ pub fn read(line: &Line, flux: &[f32], rate: u32, allowed: impl Fn(f64) -> bool)
         }
     }
     Melody { notes, tuning, onset, active, level: line.level.clone(), step }
+}
+
+/// Leaves the melody as it would be written: a slide into a note, a turn inside one and the
+/// fall at its end are how this singer sings it, and belong to the note next to them.
+fn plain(notes: &mut Vec<Note>, onset: &[f32], step: f64) {
+    // whether note `b` goes on from `a` without a rest or a new sound
+    let joined = |a: &Note, b: &Note| {
+        let f = (b.start / step).round() as usize;
+        let new = onset[f.saturating_sub(4).min(onset.len())..(f + 5).min(onset.len())].iter().copied().fold(0.0, f32::max);
+        b.start - a.end < 0.03 && (a.semitone - b.semitone).abs() <= 2 && new < 0.75
+    };
+    // the shortest first, each to the longer of its neighbours
+    loop {
+        let next = (0..notes.len())
+            .filter(|i| notes[*i].length() < SLIDE)
+            .filter_map(|i| {
+                let before = (i > 0 && joined(&notes[i - 1], &notes[i])).then(|| i - 1);
+                let after = (i + 1 < notes.len() && joined(&notes[i], &notes[i + 1])).then_some(i + 1);
+                let to = [before, after].into_iter().flatten().filter(|k| notes[*k].length() >= notes[i].length()).max_by(|a, b| notes[*a].length().total_cmp(&notes[*b].length()))?;
+                Some((i, to))
+            })
+            .min_by(|a, b| notes[a.0].length().total_cmp(&notes[b.0].length()));
+        let Some((i, to)) = next else { break };
+        (notes[to].start, notes[to].end) = (notes[to].start.min(notes[i].start), notes[to].end.max(notes[i].end));
+        notes.remove(i);
+        // (what was on both sides of a turn is one note)
+        let k = to.min(i);
+        for k in [k + 1, k] {
+            if k > 0 && k < notes.len() && notes[k - 1].semitone == notes[k].semitone && joined(&notes[k - 1], &notes[k]) {
+                notes[k - 1].end = notes[k].end;
+                notes.remove(k);
+            }
+        }
+    }
 }
 
 /// Whether the voice grows quiet or loses its pitch for a moment before frame `f`, as before a
@@ -258,6 +295,36 @@ mod tests {
         assert_eq!(line(&[(60, 0.4), (62, 0.4), (74, 0.2), (64, 0.4), (62, 0.4)]), [60, 62, 62, 64, 62]);
         // an octave that is held, and one that is a fifth away from the others, stay
         assert_eq!(line(&[(60, 0.4), (62, 0.4), (74, 0.9), (64, 0.4), (67, 0.2)]), [60, 62, 74, 64, 67]);
+    }
+
+    #[test]
+    fn a_slide_into_a_note_is_no_note_of_its_own() {
+        let step = 0.01;
+        let line = |onset: &[f32], notes: &[(f64, f64, i32)]| {
+            let mut n: Vec<Note> = notes.iter().map(|n| Note { start: n.0, end: n.1, semitone: n.2 }).collect();
+            plain(&mut n, onset, step);
+            n.iter().map(|n| ((n.start * 100.0).round() as i32, (n.end * 100.0).round() as i32, n.semitone)).collect::<Vec<_>>()
+        };
+        let calm = vec![0.0; 400];
+        // up to a note in small steps, and a turn in the middle of one
+        assert_eq!(line(&calm, &[(1.0, 1.1, 66), (1.1, 1.3, 67), (1.3, 1.4, 68), (1.4, 2.4, 69)]), [(100, 130, 67), (130, 240, 69)]);
+        assert_eq!(line(&calm, &[(1.0, 1.5, 65), (1.5, 1.6, 66), (1.6, 2.0, 65)]), [(100, 200, 65)]);
+        // a short note of the melody stays: after a rest, with a sound of its own, or far away
+        assert_eq!(line(&calm, &[(1.0, 1.5, 65), (1.6, 1.7, 66)]).len(), 2);
+        assert_eq!(line(&calm, &[(1.0, 1.5, 65), (1.5, 1.6, 69)]).len(), 2);
+        let mut sound = calm.clone();
+        sound[150] = 1.0;
+        assert_eq!(line(&sound, &[(1.0, 1.5, 65), (1.5, 1.6, 66)]).len(), 2);
+    }
+
+    #[test]
+    fn a_line_that_does_not_agree_on_a_tuning_stays_near_the_usual_one() {
+        let of = |off: &dyn Fn(usize) -> f32| tuning(&Line { pitch: (0..4000).map(|f| Some(60.0 + (f / 40 % 7) as f32 + off(f / 40))).collect(), ..Default::default() });
+        assert!((of(&|_| 0.45) - 0.45).abs() < 0.02);
+        // (each note somewhere else, a little more of them high)
+        let any = |n: usize| (n * 7 % 20) as f32 / 20.0;
+        assert!(of(&any).abs() < 0.05);
+        assert!(of(&|n| if n % 6 == 0 { 0.45 } else { any(n) }).abs() < 0.2);
     }
 
     #[test]

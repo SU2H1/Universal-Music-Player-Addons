@@ -119,6 +119,17 @@ pub struct Song {
     pub pages: Vec<(f64, f64)>,
 }
 
+impl Song {
+    /// The second at which there is something to sing (None: never).
+    fn first(&self) -> Option<f64> {
+        let (line, note) = (self.lines.first().map(|l| l.start), self.melody.notes.first().map(|n| n.start));
+        line.into_iter().chain(note).min_by(f64::total_cmp)
+    }
+}
+
+/// A song that begins with singing waits until there are this many seconds to get ready.
+const READY_S: f64 = 3.0;
+
 /// A line with notes for less of its time than this is looked at again.
 const POOR: f64 = 0.4;
 
@@ -300,6 +311,8 @@ pub struct Karaoke {
     stop: Arc<AtomicBool>,
     /// the song was told to begin (once it is ready)
     begun: bool,
+    /// a song that begins with singing: when it is told to play
+    waits: Option<Instant>,
     /// the song was over when it was told to begin: until it plays, what the player tells is
     /// about its end
     anew: bool,
@@ -350,6 +363,7 @@ impl Karaoke {
             artist: String::new(),
             stop: Arc::default(),
             begun: false,
+            waits: None,
             anew: false,
             finished: false,
             mic: None,
@@ -383,8 +397,22 @@ impl Karaoke {
         self.judged_at = None;
         self.finished = false;
         self.begun = true;
+        let first = match &lock(&self.shared.song).1 {
+            Ready::Yes(song) => song.first(),
+            _ => None,
+        };
+        let short = READY_S - first.unwrap_or(READY_S);
+        self.waits = (short > 0.0).then(|| Instant::now() + Duration::from_secs_f64(short));
+        if self.waits.is_none() {
+            self.play(path, 0.0);
+        }
+    }
+
+    /// The player plays the song from a second of it on.
+    fn play(&mut self, path: &str, from: f64) {
+        self.waits = None;
         self.anew = true;
-        self.ask("play_song", vec![("path", path.into()), ("position", 0.0.into())]);
+        self.ask("play_song", vec![("path", path.into()), ("position", from.into())]);
     }
 
     /// Lists the microphones and the outputs, on a thread of its own: it can take a moment.
@@ -456,8 +484,7 @@ impl Karaoke {
         self.artist = song.artist.clone();
         self.stop.store(true, Ordering::Relaxed);
         self.stop = Arc::default();
-        self.begun = false;
-        self.finished = false;
+        (self.begun, self.waits, self.finished) = (false, None, false);
         self.shared.key.store(0, Ordering::Relaxed);
         lock(&self.shared.sung).clear();
         self.judged = Judged::default();
@@ -492,7 +519,7 @@ impl Karaoke {
         self.open = false;
         self.stop.store(true, Ordering::Relaxed);
         self.perform(false);
-        (self.choosing, self.resting, self.chosen) = (false, false, None);
+        (self.choosing, self.resting, self.chosen, self.waits) = (false, false, None, None);
         (self.setup, self.seeking, self.found) = (false, None, None);
         self.query.clear();
         *lock(&self.shared.song) = (String::new(), Ready::No);
@@ -546,14 +573,28 @@ impl Karaoke {
                 self.prepare(&Entry::read(song));
             }
         }
-        // (sung again: the player has not begun yet, and the end of the song is not a new score)
-        self.anew &= ended;
-        if self.anew {
-            (playing, position) = (false, 0.0);
+        // time to get ready: the song rests at its beginning, and the seconds before it count
+        let left = self.waits.map_or(0.0, |w| w.saturating_duration_since(Instant::now()).as_secs_f64());
+        if self.waits.is_some() {
+            if left > 0.0 {
+                if sounds {
+                    self.ask("pause", vec![]);
+                }
+            } else {
+                let path = lock(&self.shared.song).0.clone();
+                self.play(&path, 0.0);
+            }
+            (playing, ended, position) = (false, false, 0.0);
+        } else {
+            // (sung again: the player has not begun yet, and the end of the song is not a new score)
+            self.anew &= ended;
+            if self.anew {
+                (playing, position) = (false, 0.0);
+            }
         }
         // what is heard left the transforms a window later than it went in
         let rate = self.shared.rate.load(Ordering::Relaxed);
-        let now = position - if rate > 0 { sound::late(rate) } else { 0.0 };
+        let now = if left > 0.0 { -left } else { position - if rate > 0 { sound::late(rate) } else { 0.0 } };
         enum Is {
             Empty,
             Soon(f32),
@@ -698,8 +739,12 @@ impl Karaoke {
             Trouble::Failed => Some(T::MicFailed),
             Trouble::None => None,
         };
+        // (a song that begins with singing is counted in)
+        let until = song.first().filter(|f| *f < READY_S && now < *f).map(|f| (f - now).ceil());
         if let Some(t) = hint {
             p.message(h * 0.46, self.t(t));
+        } else if let Some(until) = until {
+            p.count(until as usize);
         }
         let first = song.lines.first().map_or(f64::MAX, |l| l.start);
         if song.lines.is_empty() {
@@ -717,7 +762,9 @@ impl Karaoke {
         }
         self.judged_at = Some(Instant::now());
         let sung = lock(&self.shared.sung);
-        if all || self.delay_at.elapsed() > Duration::from_secs(5) {
+        // (soon after there is enough to know it by, so the first line is judged right as well)
+        let wait = if self.late == 0.0 { 1 } else { 5 };
+        if all || self.delay_at.elapsed() > Duration::from_secs(wait) {
             self.delay_at = Instant::now();
             if let Some(d) = score::delay(&song.melody, &sung) {
                 self.late = d;
@@ -743,13 +790,20 @@ impl Karaoke {
             "full" => {
                 self.ask("full_screen", vec![("on", (!self.full).into())]);
             }
+            // (who is ready need not wait)
+            "play" if self.waits.is_some() => self.play(&path, 0.0),
             "play" => {
                 self.ask(if self.playing { "pause" } else { "play" }, vec![]);
             }
             "seek" => {
                 self.seeking = Some(number).filter(|_| moving);
                 if !moving {
-                    self.ask("seek", vec![("position", (number * self.duration).into())]);
+                    let at = number * self.duration;
+                    if self.waits.is_some() {
+                        self.play(&path, at);
+                    } else {
+                        self.ask("seek", vec![("position", at.into())]);
+                    }
                 }
             }
             "vocals" => {
@@ -807,7 +861,9 @@ impl Karaoke {
             }
             "back" => {
                 self.choosing = false;
-                if self.begun && !self.finished {
+                if self.waits.is_some() {
+                    self.begin(&path);
+                } else if self.begun && !self.finished {
                     self.ask("play", vec![]);
                 }
             }
@@ -864,7 +920,7 @@ impl Karaoke {
             let at = lock(&self.shared.clock).at;
             self.judged_at = None;
             self.judge(&song, at, false);
-            self.finished = true;
+            (self.finished, self.waits) = (true, None);
         }
     }
 
@@ -1114,12 +1170,12 @@ mod tests {
         assert!(!frame(&mut k, "playing", 26.0));
     }
 
-    /// Sing again on the score: the player still tells the song's end until it plays again.
-    /// A player whose outputs are kept in `ctx`: the names and the one it uses.
-    fn player(outputs: &Mutex<(Vec<&'static str>, String)>) -> ump_addon::UmpHost {
+    /// A player whose outputs are kept in `ctx`: the names and the one it uses, and then what
+    /// else it was asked for.
+    fn player(outputs: &Mutex<(Vec<&'static str>, String, Vec<String>)>) -> ump_addon::UmpHost {
         use std::ffi::{c_char, c_void, CStr, CString};
         unsafe extern "C" fn call(ctx: *mut c_void, request: *const c_char) -> *mut c_char {
-            let (outputs, m) = unsafe { (&*(ctx as *const Mutex<(Vec<&str>, String)>), CStr::from_ptr(request).to_str().unwrap()) };
+            let (outputs, m) = unsafe { (&*(ctx as *const Mutex<(Vec<&str>, String, Vec<String>)>), CStr::from_ptr(request).to_str().unwrap()) };
             let (m, mut o) = (parse(m).unwrap(), lock(outputs));
             let answer = match m.str_of("call") {
                 "sound_outputs" if !o.0.is_empty() => obj(vec![("outputs", Value::Arr(o.0.iter().map(|n| Value::from(*n)).collect())), ("output", o.1.as_str().into())]),
@@ -1127,7 +1183,10 @@ mod tests {
                     o.1 = m.str_of("output").to_string();
                     obj(vec![("ok", true.into())])
                 }
-                _ => obj(vec![("error", "unknown".into())]),
+                call => {
+                    o.2.push(call.to_string());
+                    obj(vec![("error", "unknown".into())])
+                }
             };
             CString::new(answer.to_string()).unwrap().into_raw()
         }
@@ -1139,7 +1198,7 @@ mod tests {
 
     #[test]
     fn the_output_is_chosen_from_the_players() {
-        let outputs = Mutex::new((vec!["", "Speakers", "Headphones"], "Speakers".to_string()));
+        let outputs = Mutex::new((vec!["", "Speakers", "Headphones"], "Speakers".to_string(), vec![]));
         let host = player(&outputs);
         let mut k = Karaoke::new(unsafe { Host::from_raw(&host) });
         let press = |k: &mut Karaoke, key: &str| k.input(&parse(&format!(r#"{{"key": "{key}", "value": true}}"#)).unwrap());
@@ -1177,9 +1236,59 @@ mod tests {
     }
 
     #[test]
+    fn a_song_that_begins_with_singing_is_counted_in() {
+        let asked = Mutex::new((vec![], String::new(), vec![]));
+        let host = player(&asked);
+        let mut k = Karaoke::new(unsafe { Host::from_raw(&host) });
+        let song = |first: f64| {
+            let melody = Melody { notes: vec![melody::Note { start: first, end: first + 1.0, semitone: 60 }], ..Melody::default() };
+            Song { mask: Mask::flat(4, 0), melody, lines: vec![], pages: vec![] }
+        };
+        (k.open, k.on) = (true, true);
+        let frame = |k: &mut Karaoke, state: &str, at: f64| {
+            let m = parse(&format!(r#"{{"event": "frame", "state": "{state}", "position": {at}, "duration": 9, "song": {{"path": "/a.flac"}}}}"#)).unwrap();
+            k.stage(&m);
+            std::mem::take(&mut lock(&asked).2)
+        };
+        let press = |k: &mut Karaoke, key: &str| {
+            k.input(&parse(&format!(r#"{{"key": "{key}", "value": true}}"#)).unwrap());
+            std::mem::take(&mut lock(&asked).2)
+        };
+        // there is time enough
+        *lock(&k.shared.song) = ("/a.flac".into(), Ready::Yes(Arc::new(song(3.0))));
+        assert_eq!(frame(&mut k, "paused", 0.4), ["play_song"]);
+        assert!(k.waits.is_none());
+        // sung at once: the music rests at the beginning, whatever the player still tells
+        *lock(&k.shared.song) = ("/a.flac".into(), Ready::Yes(Arc::new(song(0.6))));
+        k.begun = false;
+        assert_eq!(frame(&mut k, "playing", 0.4), [""; 0]);
+        let left = k.waits.unwrap().saturating_duration_since(Instant::now()).as_secs_f64();
+        assert!((1.5..=2.4).contains(&left), "{left}");
+        assert_eq!(frame(&mut k, "playing", 0.4), ["pause"]);
+        let clock = lock(&k.shared.clock).at;
+        assert!((-2.4..-1.5).contains(&clock), "{clock}");
+        // then it plays, once
+        k.waits = Some(Instant::now());
+        assert_eq!(frame(&mut k, "paused", 0.4), ["play_song"]);
+        assert_eq!(frame(&mut k, "playing", 0.0), [""; 0]);
+        // who is ready need not wait, and sings it again after the same time
+        assert_eq!(press(&mut k, "again"), [""; 0]);
+        assert_eq!(press(&mut k, "play"), ["play_song"]);
+        assert!(k.waits.is_none());
+        // another song is chosen meanwhile, or not
+        press(&mut k, "again");
+        press(&mut k, "choose");
+        assert!(k.choosing);
+        k.waits = Some(Instant::now());
+        assert_eq!(press(&mut k, "back"), [""; 0]);
+        assert!(k.waits.is_some_and(|w| w > Instant::now()));
+    }
+
+    /// Sing again on the score: the player still tells the song's end until it plays again.
+    #[test]
     fn singing_again_after_the_end_begins_the_song() {
         let mut k = Karaoke::new(unsafe { Host::from_raw(std::ptr::null()) });
-        let melody = Melody { notes: vec![melody::Note { start: 1.0, end: 2.0, semitone: 60 }], ..Melody::default() };
+        let melody = Melody { notes: vec![melody::Note { start: 5.0, end: 6.0, semitone: 60 }], ..Melody::default() };
         let song = Song { mask: Mask::flat(4, 0), melody, lines: vec![], pages: vec![] };
         *lock(&k.shared.song) = ("/a.flac".into(), Ready::Yes(Arc::new(song)));
         (k.open, k.on, k.begun) = (true, true, true);

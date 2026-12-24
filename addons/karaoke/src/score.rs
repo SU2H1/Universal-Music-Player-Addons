@@ -64,10 +64,13 @@ fn worth(d: f32) -> f32 {
     ((1.2 - d.abs()) / 0.7).clamp(0.0, 1.0)
 }
 
-/// How far from a note's height the drawn line is still on its bar, in semitones.
-const ON_BAR: f64 = 0.6;
-/// The part of a note that is enough for all of it: a voice takes a moment to arrive.
-const ENOUGH: f64 = 0.9;
+/// How far from a note's height the drawn line is still on its bar, in semitones: they touch
+/// that far (`screen::Paint::bar()`).  With 0.6 and nine tenths for `ENOUGH`, a trained singer who
+/// sang the same songs a second time got 77 % of the notes; now it is 88 %.
+pub const ON_BAR: f64 = 0.85;
+/// The part of a note that is enough for all of it: a voice takes a moment to arrive, and
+/// nobody holds every note as long as the song's own singer.
+const ENOUGH: f64 = 0.7;
 
 /// The stretches of a note in which the voice is on its bar: (from, to) in the song's seconds.
 /// `late`: the microphone's delay, still in the times of `sung`.
@@ -375,7 +378,7 @@ pub fn judge(melody: &Melody, sung: &[Sung], late: f64, now: f64) -> Judged {
         begins.sort_by(f64::total_cmp);
         // (what is late in every note is the way through the air and the cable)
         let usual = begins[begins.len() / 2].clamp(-0.12, 0.12);
-        out.timing = begins.iter().map(|b| (1.0 - ((b - usual).abs() - 0.05) / 0.2).clamp(0.0, 1.0)).sum::<f64>() as f32 / begins.len() as f32;
+        out.timing = begins.iter().map(|b| (1.0 - ((b - usual).abs() - 0.08) / 0.25).clamp(0.0, 1.0)).sum::<f64>() as f32 / begins.len() as f32;
     }
     out.steady = if long > 0.0 { steady / long } else { out.pitch };
     if loud.len() >= 8 {
@@ -466,6 +469,9 @@ mod tests {
         assert!(flat.iter().all(|n| *n == 0.0), "{flat:?}");
         let shaking = notes(&|_, t| Some(0.8 * (t * 5.5 * std::f64::consts::TAU).sin() as f32));
         assert!(shaking.iter().all(|n| *n > 0.9), "{shaking:?}");
+        // about how far off most people sing (the bar and the line are thick enough to touch)
+        let near = notes(&|n, _| Some(if n % 2 == 0 { 0.7 } else { -0.7 }));
+        assert!(near.iter().all(|n| *n > 0.9), "{near:?}");
         // sliding past the height of a note is not singing it
         let slide = notes(&|_, t| Some((t * 25.0) as f32 - 5.5));
         assert!(slide.iter().all(|n| *n < 0.2), "{slide:?}");

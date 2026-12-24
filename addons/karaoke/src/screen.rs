@@ -5,7 +5,7 @@
 use ump_addon::json::{obj, Value};
 
 use crate::melody::{Melody, Note};
-use crate::score::{calm, hits, off, section, Judged, Sung, Technique, SECTIONS, TECHNIQUES};
+use crate::score::{calm, hits, off, section, Judged, Sung, Technique, ON_BAR, SECTIONS, TECHNIQUES};
 use crate::text::{text, T};
 use crate::words::Line;
 
@@ -121,6 +121,13 @@ impl Paint {
         self.text(self.w * 0.5, y, size, "center", WHITE, words);
     }
 
+    /// The seconds until a song begins that begins with singing.
+    pub fn count(&mut self, seconds: usize) {
+        let (r, y) = (self.h * 0.055, self.h * 0.475);
+        self.rect((self.w * 0.5 - r, y - r, r * 2.0, r * 2.0), r, PANEL);
+        self.text(self.w * 0.5, y, r * 1.3, "center", GOOD, &seconds.to_string());
+    }
+
     /// The song's name before the first line.
     pub fn title(&mut self, title: &str, artist: &str) {
         let (w, h) = (self.w, self.h);
@@ -157,7 +164,8 @@ impl Paint {
             let ly = y + h * (0.08 + 0.14 * i as f64);
             self.path(&[(x + 6.0, ly), (x + w - 6.0, ly)], "#ffffff1c", 1.0);
         }
-        let thick = (row * 1.25).clamp(5.0, h * 0.075);
+        // (with half of the line's own thickness a bar is as high as `score::ON_BAR` is wide)
+        let thick = (row * 2.0 * ON_BAR / 1.26).clamp(5.0, h * 0.08);
         for (_, n) in &notes {
             let (a, b) = (x_of(n.start.max(page.0)), x_of(n.end.min(page.1)));
             let r = (a, y_of(n.semitone as f64) - thick / 2.0, (b - a - 1.5).max(3.0), thick);

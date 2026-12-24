@@ -93,6 +93,16 @@ fn stamped(lrc: &str) -> Vec<Stamped> {
     out
 }
 
+/// Whether a line only says who made the song, as many files do at their beginning (作詞：…).
+fn credit(line: &str) -> bool {
+    const ASIAN: [&str; 14] = ["作詞", "作词", "作曲", "編曲", "编曲", "詞曲", "词曲", "作詞作曲", "作词作曲", "作詞・作曲", "作詞/作曲", "詞", "词", "曲"];
+    const WESTERN: [&str; 9] = ["lyrics", "lyricist", "music", "composer", "composed", "written", "writer", "arranged", "arranger"];
+    let line = line.trim().to_lowercase();
+    let Some((who, name)) = line.split_once([':', '：']).or_else(|| line.split_once(" by ")) else { return false };
+    let who = who.trim().trim_end_matches(" by").trim_end();
+    !name.trim().is_empty() && (ASIAN.contains(&who) || WESTERN.contains(&who))
+}
+
 /// How long a reading is sung for, in beats: a small ゃ belongs to the kana before it.
 fn beats(kana: &str) -> usize {
     kana.chars().filter(|c| is_kana(*c) && !"ぁぃぅぇぉゃゅょゎァィゥェォャュョヮ".contains(*c)).count()
@@ -187,6 +197,8 @@ fn said_at(beats: &[Beat], said: &Said) -> Vec<Option<f64>> {
 const NEAR: f64 = 0.1;
 /// A line begins where its first word was heard when that is so many seconds from the file's time.
 const OFF: f64 = 0.25;
+/// How late a line of the file may be, in seconds, to be looked for in the phrase before its time.
+const LATE: f64 = 2.5;
 
 /// The voice of a song as the timing needs it.
 struct Voice<'a>(&'a Melody);
@@ -213,6 +225,22 @@ impl Voice<'_> {
     fn next(&self, at: f64) -> f64 {
         let (a, b) = (self.frame(at), self.frame(at + 1.0));
         (a..b).find(|f| self.0.active[*f]).map_or(at, |f| if f == a { at } else { f as f64 * self.0.step })
+    }
+
+    /// The beginning of the phrase that goes on at a moment (never before `least`): the voice
+    /// from there on stops for no more than a consonant or a breath.
+    fn since(&self, at: f64, least: f64) -> f64 {
+        const BREATH_S: f64 = 0.2;
+        let mut first = at;
+        for f in (self.frame(least)..self.frame(at)).rev() {
+            let t = f as f64 * self.0.step;
+            if self.0.active[f] {
+                first = t;
+            } else if first - t > BREATH_S {
+                break;
+            }
+        }
+        first
     }
 
     /// The last moment the voice is heard in a stretch (its beginning when it never is).
@@ -316,6 +344,7 @@ impl Voice<'_> {
 pub fn lines(lrc: &str, dictionary: Option<&Dictionary>, melody: &Melody, heard: &[bool], length: f64, listen: Option<&Listen>) -> Vec<Line> {
     let voice = Voice(melody);
     let mut file = stamped(lrc);
+    file.retain(|l| !credit(&l.parts.iter().map(|p| p.1.as_str()).collect::<String>()));
     // Japanese readings only where the song is in Japanese: kana in its lyrics
     let japanese = file.iter().flat_map(|l| &l.parts).any(|p| p.1.chars().any(is_kana));
     let dictionary = dictionary.filter(|_| japanese);
@@ -398,10 +427,12 @@ pub fn lines(lrc: &str, dictionary: Option<&Dictionary>, melody: &Melody, heard:
     paces.sort_by(f64::total_cmp);
     let of = |share: f64| paces.get((paces.len() as f64 * share) as usize).copied().unwrap_or(0.25);
     let (pace, usual) = (of(0.5), of(0.35));
-    // the lines without word times of their own are listened to
+    // the lines without word times of their own are listened to, each from where its phrase
+    // begins: the file may be late (but the line before needs its time first)
     let (known, asked): (Vec<usize>, Vec<_>) = (0..drafts.len()).filter(|i| drafts[*i].parts.len() == 1).map(|i| {
         let d = &drafts[i];
-        (i, (d.start, d.most(pace), d.parts[0].1.iter().map(|b| b.text.as_str()).collect::<String>()))
+        let least = i.checked_sub(1).map_or(0.0, |b| drafts[b].start + drafts[b].weight * pace);
+        (i, (voice.since(d.start, least.max(d.start - LATE)), d.most(pace), d.parts[0].1.iter().map(|b| b.text.as_str()).collect::<String>()))
     }).unzip();
     let mut said = vec![Said::new(); drafts.len()];
     if let Some(listen) = listen {
@@ -467,6 +498,36 @@ mod tests {
         let at: Vec<f64> = l.iter().map(|l| l.at).collect();
         assert_eq!(at, [9.5, 12.0, 14.0, 39.5, 62.0]);
         assert_eq!(l[4].parts, [(62.0, "One ".to_string()), (62.6, "two".to_string()), (63.5, String::new())]);
+    }
+
+    #[test]
+    fn lines_about_who_made_the_song_are_not_sung() {
+        for l in ["作詞：三浦徳子 作曲：林哲司", "作曲 : 林哲司", "编曲: A", "Lyrics by: Somebody", "Written by Somebody", " Composer：B "] {
+            assert!(credit(l), "{l}");
+        }
+        for l in ["曲がり角で会おう", "作詞：", "written in the stars: you", "Stand by me", "music: ", "Lyrics", "詞を書いて：君に"] {
+            assert!(!credit(l), "{l}");
+        }
+        let l = lines("[00:00.00]作詞：A 作曲：B\n[00:01.00]Sing it to me now", None, &voice(&[1.0], 3.0, 6.0), &[true; 517], 6.0, None);
+        assert_eq!(l.iter().map(|l| l.pieces[0].text.as_str()).collect::<Vec<_>>(), ["Sing "]);
+    }
+
+    #[test]
+    fn a_line_that_is_late_in_the_file_is_looked_for_in_its_phrase() {
+        // the voice sings from 1 to 4 seconds; the file has the line at 2.4
+        let m = voice(&[1.0, 1.5, 2.0, 2.5], 4.0, 8.0);
+        let asked = std::cell::RefCell::new(vec![]);
+        let listen = |l: &[(f64, f64, String)]| {
+            asked.borrow_mut().extend(l.iter().map(|l| l.0));
+            l.iter().map(|_| vec![(0, 1.0), (4, 1.5)]).collect()
+        };
+        let l = lines("[00:02.40]Four little words here", None, &m, &m.active, 8.0, Some(&listen));
+        assert!((asked.borrow()[0] - 1.0).abs() < 0.05, "{asked:?}");
+        assert!((l[0].start - 1.0).abs() < 0.05, "{l:?}");
+        // a line before it that is still sung there keeps its words
+        asked.borrow_mut().clear();
+        lines("[00:01.00]Four little words here\n[00:02.40]And four more words", None, &m, &m.active, 8.0, Some(&listen));
+        assert!(asked.borrow()[1] > 2.0, "{asked:?}");
     }
 
     #[test]
