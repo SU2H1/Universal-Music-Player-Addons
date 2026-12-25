@@ -215,7 +215,7 @@ pub fn prepare(ffmpeg: &str, path: &str, lyrics: &str, stop: &AtomicBool, progre
         return Err(T::Failed);
     }
     progress(0.65);
-    let listen = reader().map(|r| |lines: &[(f64, f64, String)]| r.words(&little, lines, stop, &|p| progress(0.65 + 0.35 * p)));
+    let listen = reader().map(|r| |lines: &[words::Asked]| r.words(&little, lines, stop, &|p| progress(0.65 + 0.35 * p)));
     let (melody, lines) = sung(&line, &flux, &odds, &tone, lyrics, length, listen.as_ref().map(|l| l as &words::Listen));
     let pages = screen::pages(&melody, &lines);
     Ok(Song { mask: parts.mask, melody, lines, pages })

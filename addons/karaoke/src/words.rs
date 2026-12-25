@@ -168,9 +168,20 @@ fn split(run: &Run) -> Vec<Beat> {
 /// When the parts of a line were heard: how many characters of the line come before each, and
 /// its second.
 pub type Said = Vec<(usize, f64)>;
-/// Listens for the words of some lines (from when to when, and the text of each), as
-/// `speech.rs` does; one answer for each, empty where nothing is known.
-pub type Listen<'a> = dyn Fn(&[(f64, f64, String)]) -> Vec<Said> + 'a;
+/// A line whose words are listened for.
+#[derive(Debug)]
+pub struct Asked {
+    /// From when to when it may be sung.
+    pub from: f64,
+    pub to: f64,
+    /// The file's time for it.
+    pub file: f64,
+    pub text: String,
+}
+
+/// Listens for the words of some lines, as `speech.rs` does; one answer for each, empty where
+/// nothing is known.
+pub type Listen<'a> = dyn Fn(&[Asked]) -> Vec<Said> + 'a;
 
 /// When each beat of a line begins by what was heard: the second of the part it is in, a little
 /// later when it is not the part's beginning.
@@ -449,33 +460,26 @@ pub fn lines(lrc: &str, dictionary: Option<&Dictionary>, melody: &Melody, heard:
     let (known, asked): (Vec<usize>, Vec<_>) = (0..drafts.len()).filter(|i| drafts[*i].parts.len() == 1).map(|i| {
         let d = &drafts[i];
         let least = i.checked_sub(1).map_or(0.0, |b| drafts[b].start + drafts[b].weight * pace);
-        (i, (voice.since(d.start, least.max(d.start - LATE)), d.most(pace), d.parts[0].1.iter().map(|b| b.text.as_str()).collect::<String>()))
+        let text = d.parts[0].1.iter().map(|b| b.text.as_str()).collect();
+        (i, Asked { from: voice.since(d.start, least.max(d.start - LATE)), to: d.most(pace), file: d.start, text })
     }).unzip();
     let mut said = vec![Said::new(); drafts.len()];
     if let Some(listen) = listen {
         for ((i, mut s), a) in known.into_iter().zip(listen(&asked)).zip(&asked) {
             // (a bracket or a dash is not heard)
-            let letters: Vec<bool> = a.2.chars().map(char::is_alphanumeric).collect();
+            let letters: Vec<bool> = a.text.chars().map(char::is_alphanumeric).collect();
             s.retain(|(at, _)| letters.get(*at) == Some(&true));
-            // (the file's time is the better one when both are about the same)
-            let first = s.first().filter(|f| !letters[..f.0].contains(&true)).map(|f| voice.next(f.1));
+            // (the file's time is the better one when both are about the same ...)
+            let far = |t: f64| (t - drafts[i].start).abs() > OFF;
             // (... but when the voice begins with the word after a silence, so does the line)
-            let after_silence = |t: f64| t < drafts[i].start && voice.heard((t - 0.3).max(0.0), t) < 0.05;
-            if let Some(at) = first.filter(|t| (t - drafts[i].start).abs() > OFF || after_silence(*t)) {
-                // (words heard before the file's time, though they have room between it and the
-                // next one: that was something else)
-                let start = drafts[i].start;
-                let later = s.partition_point(|p| p.1 < start);
-                let room = s.get(later).filter(|_| later > 0).is_some_and(|p| {
-                    let mut before = 0;
-                    let weight: f64 = drafts[i].parts[0].1.iter().take_while(|b| { let first = before < p.0; before += b.text.chars().count(); first }).map(|b| b.weight).sum();
-                    p.1 - start > weight * pace
-                });
-                if room {
-                    s.drain(..later);
-                } else {
-                    begin(&mut drafts, i, at);
-                }
+            let after_silence = |t: f64| voice.heard((t - 0.3).max(0.0), t) < 0.05;
+            // the blank before a Japanese line is heard too: the line begins with it when the voice
+            // does, and otherwise the last word before is still held there
+            let first = s.partition_point(|p| p.0 == s[0].0);
+            let first = s[..first].iter().map(|f| (f.1, voice.next(f.1)));
+            let first = first.clone().find(|f| after_silence(f.1)).or(first.last()).filter(|_| !letters[..s[0].0].contains(&true));
+            if let Some((_, at)) = first.filter(|(heard, at)| far(*heard) && far(*at) || *at < drafts[i].start && after_silence(*at)) {
+                begin(&mut drafts, i, at);
             }
             said[i] = s;
         }
@@ -612,8 +616,8 @@ mod tests {
         // the voice sings from 1 to 4 seconds; the file has the line at 2.4
         let m = voice(&[1.0, 1.5, 2.0, 2.5], 4.0, 8.0);
         let asked = std::cell::RefCell::new(vec![]);
-        let listen = |l: &[(f64, f64, String)]| {
-            asked.borrow_mut().extend(l.iter().map(|l| l.0));
+        let listen = |l: &[Asked]| {
+            asked.borrow_mut().extend(l.iter().map(|l| l.from));
             l.iter().map(|_| vec![(0, 1.0), (4, 1.5)]).collect()
         };
         let l = lines("[00:02.40]Four little words here", None, &m, &m.active, 8.0, Some(&listen));
@@ -657,11 +661,11 @@ mod tests {
         // time in the file is 0.8 seconds early
         let m = voice(&[1.0], 9.0, 10.0);
         let lrc = "[00:01.00]Hello my friend\n[00:05.00]Good night\n[00:09.00]<00:09.00>Bye <00:09.40>now";
-        let heard = |asked: &[(f64, f64, String)]| {
-            let texts: Vec<&str> = asked.iter().map(|a| a.2.as_str()).collect();
+        let heard = |asked: &[Asked]| {
+            let texts: Vec<&str> = asked.iter().map(|a| a.text.as_str()).collect();
             // (a line with word times of its own is not asked for)
             assert_eq!(texts, ["Hello my friend", "Good night"]);
-            assert!(asked.iter().all(|a| a.0 < a.1));
+            assert!(asked.iter().all(|a| a.from < a.to));
             vec![vec![(0, 1.05), (6, 3.0), (9, 3.4)], vec![(0, 5.8), (5, 7.0)]]
         };
         let l = lines(lrc, None, &m, &[], 10.0, Some(&heard));
@@ -671,22 +675,23 @@ mod tests {
         }
         assert!(l.windows(2).all(|w| w[0].end <= w[1].start + 1e-9), "{l:?}");
         // where nothing was heard the words are laid out as before
-        let nothing = |asked: &[(f64, f64, String)]| vec![vec![]; asked.len()];
+        let nothing = |asked: &[Asked]| vec![vec![]; asked.len()];
         assert_eq!(lines(lrc, None, &m, &[], 10.0, Some(&nothing)), lines(lrc, None, &m, &[], 10.0, None));
     }
 
     #[test]
-    fn what_was_heard_before_a_lines_time_is_not_its_first_word() {
-        // the last word of the line before is taken for "And", which has all the room it needs
-        // between the file's time and the next word
-        let m = voice(&[1.0], 9.0, 10.0);
-        let lrc = "[00:01.00]Hello my friend\n[00:05.00]And tomorrow";
-        let heard = |second: f64| move |_: &[(f64, f64, String)]| vec![vec![(0, 1.05), (6, 2.0), (9, 3.0)], vec![(0, 4.3), (4, second)]];
-        let l = lines(lrc, None, &m, &[], 10.0, Some(&heard(6.5)));
-        assert!((l[1].start - 5.0).abs() < 0.06, "{l:?}");
-        // without that room the line is early
-        let l = lines(lrc, None, &m, &[], 10.0, Some(&heard(5.05)));
-        assert!((l[1].start - 4.3).abs() < 0.06, "{l:?}");
+    fn a_line_heard_before_its_time_begins_there() {
+        // "To you... yes, my love": the singer rests after "you", so there is room for both words
+        // after the file's time as well, but they are sung before it
+        let mut m = voice(&[0.65, 0.9, 3.1, 3.7], 5.0, 8.0);
+        let rest = m.active.len() * 9 / 32..m.active.len() * 12 / 32;
+        m.active[rest].fill(false);
+        let heard = |_: &[Asked]| vec![vec![(0, 0.61), (3, 0.85), (10, 3.15), (15, 3.75), (18, 3.97)]];
+        let l = lines("[00:02.07]To you... yes, my love", None, &m, &m.active, 8.0, Some(&heard));
+        let at = |word: &str| l[0].pieces.iter().find(|p| p.text.starts_with(word)).map(|p| p.start).unwrap();
+        for (word, t) in [("To", 0.65), ("you", 0.9), ("yes", 3.1), ("my", 3.7)] {
+            assert!((at(word) - t).abs() < 0.06, "{word}: {:?}", l[0].pieces);
+        }
     }
 
     #[test]
@@ -695,7 +700,7 @@ mod tests {
         let mut m = voice(&[1.0, 5.0, 5.2], 7.0, 8.0);
         let silence = m.active.len() * 3 / 8..m.active.len() * 5 / 8;
         m.active[silence].fill(false);
-        let heard = |_: &[(f64, f64, String)]| vec![vec![(0, 1.0), (6, 1.6)], vec![(0, 4.95), (5, 5.6)]];
+        let heard = |_: &[Asked]| vec![vec![(0, 1.0), (6, 1.6)], vec![(0, 4.95), (5, 5.6)]];
         let l = lines("[00:01.00]Hello friend\n[00:05.32]Stay here", None, &m, &m.active, 8.0, Some(&heard));
         assert!((l[1].start - 5.0).abs() < 0.03, "{l:?}");
     }
