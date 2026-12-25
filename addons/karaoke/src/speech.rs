@@ -50,6 +50,10 @@ const STRETCH: f64 = 28.0;
 const AROUND: f64 = 0.5;
 /// A line may begin this much before its time.
 const EARLY: f64 = 0.5;
+/// Each word that is missing at its beginning may be this much before the next one, and not
+/// sooner than this after the last word of the line before.
+const WORD: f64 = 0.7;
+const BETWEEN: f64 = 0.2;
 
 /// Weights in one byte each: `rows` (one for each number that comes out) by `columns`.
 struct Grid {
@@ -544,24 +548,44 @@ impl Speech {
             words.extend(read[g.clone()].iter().flat_map(|r| r.words.iter().copied()).take(WORDS - before.len() - 1));
             words.push(END);
             let looks = self.look(&words, &self.hear(&x, stop)?);
+            let moment = |t: f64| (((t - from).max(0.0) * PER_S) as usize).min(MOMENTS);
             let mut first = before.len();
-            let of = |i: usize| {
+            let mut out: Vec<Said> = vec![];
+            for i in g.clone() {
                 let (l, r) = (&lines[i], &read[i]);
                 let n = r.words.len();
                 // (what is before the line is the word before it)
                 let rows = first - 1..first + n;
                 first += n;
-                let moment = |t: f64| (((t - from).max(0.0) * PER_S) as usize).min(MOMENTS);
-                let (a, b) = (moment(l.0 - EARLY), moment(l.1));
-                if n == 0 || rows.end >= words.len() || b < a + n + 1 {
-                    return vec![];
+                if n == 0 || rows.end >= words.len() {
+                    out.push(vec![]);
+                    continue;
                 }
-                let x: Vec<f32> = rows.flat_map(|w| &looks[w * MOMENTS..][a..b]).copied().collect();
-                let begins = follow(&x, b - a).into_iter().skip(1);
-                // (a word at the very beginning of where it was looked for was not found there)
-                r.at.iter().zip(begins).filter(|(_, t)| *t > 1).filter_map(|(at, t)| Some(((*at)?, from + (a + t) as f64 / PER_S))).collect()
-            };
-            Some(g.clone().map(of).collect())
+                let within = |a: usize, b: usize| -> Said {
+                    if b < a + n + 1 {
+                        return vec![];
+                    }
+                    let x: Vec<f32> = rows.clone().flat_map(|w| &looks[w * MOMENTS..][a..b]).copied().collect();
+                    let begins = follow(&x, b - a).into_iter().enumerate().skip(1);
+                    // (words crowded at the very beginning of where they were looked for were not
+                    // found there)
+                    r.at.iter().zip(begins).filter(|(_, (w, t))| t > w).filter_map(|(at, (_, t))| Some(((*at)?, from + (a + t) as f64 / PER_S))).collect()
+                };
+                let b = moment(l.1);
+                let mut said = within(moment(l.0 - EARLY), b);
+                // a line whose first words are not there is late in the file: they are looked for a
+                // little before the first one that is, but not in the line before
+                let missing = said.first().map_or(0, |s| r.at.iter().flatten().filter(|at| **at < s.0).count());
+                if missing > 0 {
+                    let least = out.last().and_then(|o| o.last()).map_or(0.0, |s| s.1 + BETWEEN);
+                    let earlier = within(moment(least.max(said[0].1 - WORD * missing as f64)), b);
+                    if earlier.len() > said.len() {
+                        said = earlier;
+                    }
+                }
+                out.push(said);
+            }
+            Some(out)
         };
         let (next, done) = (AtomicUsize::new(0), AtomicUsize::new(0));
         let found: Mutex<Vec<Said>> = Mutex::new(vec![vec![]; lines.len()]);

@@ -12,7 +12,17 @@ use crate::melody::{Melody, Note};
 pub struct Sung {
     pub at: f64,
     pub pitch: Option<f32>,
+    /// that of a second voice, where two sing into one microphone
+    pub other: Option<f32>,
     pub level: f32,
+}
+
+impl Sung {
+    /// The voice that sings this note: the second one only where it is on it and the first is not.
+    pub fn voice(&self, target: f32) -> Option<f32> {
+        let on = |p: &f32| off(*p, target).abs() as f64 <= ON_BAR;
+        self.pitch.filter(on).or(self.other.filter(on)).or(self.pitch)
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -91,7 +101,7 @@ fn heard(n: &Note, tuning: f32, sung: &[Sung], late: f64) -> (Vec<(f64, f64)>, f
     let mut out: Vec<(f64, f64)> = vec![];
     let mut near = 0.0;
     for run in mine.split(|s| s.pitch.is_none()).filter(|r| !r.is_empty()) {
-        let line: Vec<(f64, f64)> = run.iter().filter_map(|s| s.pitch.map(|p| (s.at - late, off(p, target) as f64))).collect();
+        let line: Vec<(f64, f64)> = run.iter().filter_map(|s| s.voice(target).map(|p| (s.at - late, off(p, target) as f64))).collect();
         let line = calm(&line);
         for w in line.windows(2).filter(|w| w[0].0 >= n.start && w[1].0 <= n.end && w[0].1.abs() > ON_BAR) {
             near += ((NEAR - w[0].1.abs()) / (NEAR - ON_BAR)).max(0.0) * (w[1].0 - w[0].0);
@@ -112,7 +122,7 @@ fn heard(n: &Note, tuning: f32, sung: &[Sung], late: f64) -> (Vec<(f64, f64)>, f
 
 /// How much a note counts by how sure it is what the singer sings there (`Note::sure`).
 fn counts(sure: f32) -> f32 {
-    ((sure - 0.24) / 0.34).clamp(0.1, 1.0)
+    ((sure - 0.7) / 0.25).clamp(0.05, 1.0)
 }
 
 /// How far to each side `calm()` looks: about one whole tremble of a voice.
@@ -358,7 +368,7 @@ pub fn judge(melody: &Melody, sung: &[Sung], late: f64, now: f64) -> Judged {
             continue;
         }
         let around = &sung[first(n.start - 0.3)..first((n.start + 0.4).min(n.end))];
-        if let Some(b) = around.iter().find(|s| s.pitch.is_some_and(|p| worth(off(p, target)) > 0.6)) {
+        if let Some(b) = around.iter().find(|s| s.voice(target).is_some_and(|p| worth(off(p, target)) > 0.6)) {
             // (only notes that begin after another height or a pause show when they were begun)
             let before = i.checked_sub(1).map(|b| melody.notes[b]);
             if before.is_none_or(|b| n.start - b.end > 0.1 || b.semitone != n.semitone) {
@@ -367,7 +377,7 @@ pub fn judge(melody: &Melody, sung: &[Sung], late: f64, now: f64) -> Judged {
         }
         if n.length() > 0.4 {
             // the middle of a long note, trembling smoothed out
-            let inner: Vec<f32> = sung[first(n.start + 0.1)..first(n.end - 0.05)].iter().filter_map(|s| s.pitch).map(|p| off(p, target)).collect();
+            let inner: Vec<f32> = sung[first(n.start + 0.1)..first(n.end - 0.05)].iter().filter_map(|s| s.voice(target)).map(|p| off(p, target)).collect();
             if inner.len() > 20 {
                 let smooth: Vec<f32> = inner.windows(17).map(|w| w.iter().sum::<f32>() / 17.0).collect();
                 let mean = smooth.iter().sum::<f32>() / smooth.len() as f32;
@@ -463,7 +473,7 @@ mod tests {
                 let t = at - late;
                 let n = m.notes.iter().position(|n| n.start <= t && t < n.end);
                 let pitch = n.and_then(|n| f(n, t - m.notes[n].start).map(|d| m.notes[n].semitone as f32 + d));
-                Sung { at, pitch, level: -30.0 + 4.0 * (t as f32 * 0.9).sin() }
+                Sung { at, pitch, other: None, level: -30.0 + 4.0 * (t as f32 * 0.9).sin() }
             })
             .collect()
     }
@@ -509,6 +519,18 @@ mod tests {
         // sliding past the height of a note is not singing it
         let slide = notes(&|_, t| Some((t * 25.0) as f32 - 5.5));
         assert!(slide.iter().all(|n| *n < 0.2), "{slide:?}");
+    }
+
+    #[test]
+    fn of_two_voices_the_one_on_the_note_counts() {
+        let m = melody();
+        // a third above the melody, with the melody beside it in every note but the first
+        let mut two = sing(&m, 0.0, |_, _| Some(4.0));
+        let melody = sing(&m, 0.0, |n, _| (n > 0).then_some(0.2));
+        two.iter_mut().zip(&melody).for_each(|(s, m)| s.other = m.pitch);
+        let j = judge(&m, &two, 0.0, 21.0);
+        assert!(j.notes[0] == Some(0.0) && j.notes[1..].iter().all(|n| n.unwrap() > 0.9), "{:?}", j.notes);
+        assert_eq!(two[two.len() / 2].voice(0.0), two[two.len() / 2].pitch);
     }
 
     #[test]

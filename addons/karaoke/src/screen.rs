@@ -193,14 +193,14 @@ impl Paint {
         let mut lines = vec![];
         for v in &sung[from..to] {
             let at = v.at - late;
-            let Some(p) = v.pitch else {
-                lines.push(std::mem::take(&mut line));
-                continue;
-            };
             while near + 1 < notes.len() && notes[near].1.end < at && (notes[near + 1].1.start - at) < (at - notes[near].1.end) {
                 near += 1;
             }
             let target = notes.get(near).map_or(middle, |n| n.1.semitone as f64);
+            let Some(p) = v.voice(target as f32 + melody.tuning) else {
+                lines.push(std::mem::take(&mut line));
+                continue;
+            };
             let height = target + off(p - melody.tuning, target as f32) as f64;
             if line.last().is_some_and(|l| at - l.0 > 0.15 || (height - l.1).abs() > 5.0) {
                 lines.push(std::mem::take(&mut line));

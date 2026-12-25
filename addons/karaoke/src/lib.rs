@@ -135,7 +135,7 @@ const POOR: f64 = 0.4;
 
 /// The notes to sing and the lyrics' lines, from the voice's `line`: only what the singer
 /// sings, not the instruments the voice still holds (`odds` of `singer.rs`).
-fn sung(line: &pitch::Line, flux: &[f32], odds: &[f32], lyrics: &str, length: f64, listen: Option<&words::Listen>) -> (Melody, Vec<Line>) {
+fn sung(line: &pitch::Line, flux: &[f32], odds: &[f32], tone: &[f32], lyrics: &str, length: f64, listen: Option<&words::Listen>) -> (Melody, Vec<Line>) {
     let read = |more: &dyn Fn(f64) -> f32, allowed: &dyn Fn(f64) -> bool, faint: &dyn Fn(f64) -> bool| {
         let sings = singer::sings(odds, more);
         let at = |f| pitch::seconds(f, separate::VOICE_RATE);
@@ -159,8 +159,14 @@ fn sung(line: &pitch::Line, flux: &[f32], odds: &[f32], lyrics: &str, length: f6
     if unlike > 0.0 || listen.is_some() {
         lines = lines_of(&all, listen);
     }
+    let odds: Vec<f32> = odds.iter().map(|o| if *o == 0.0 { 0.0 } else { o + unlike }).collect();
+    let done = |mut melody: Melody, mut lines: Vec<Line>| {
+        words::finish(&mut lines, &mut melody);
+        singer::trust(&mut melody.notes, line, &odds, tone);
+        (melody, lines)
+    };
     if lines.is_empty() {
-        return (all.0, lines);
+        return done(all.0, lines);
     }
     let within = |at: f64| {
         let i = lines.partition_point(|l| l.start - 0.15 <= at);
@@ -172,7 +178,7 @@ fn sung(line: &pitch::Line, flux: &[f32], odds: &[f32], lyrics: &str, length: f6
     // voices at once), what may be one counts too
     let poor: Vec<bool> = lines.iter().map(|l| melody.sung(l.start, l.end) < POOR * (l.end - l.start)).collect();
     if !poor.contains(&true) {
-        return (melody, lines);
+        return done(melody, lines);
     }
     let faint = |at: f64| within(at).is_some_and(|i| poor[i]);
     let more = |at: f64| match within(at) {
@@ -180,7 +186,8 @@ fn sung(line: &pitch::Line, flux: &[f32], odds: &[f32], lyrics: &str, length: f6
         Some(_) => singer::IN_A_LINE,
         None => 0.0,
     };
-    (read(&|at| unlike + more(at), &inside, &faint).0, lines)
+    let melody = read(&|at| unlike + more(at), &inside, &faint).0;
+    done(melody, lines)
 }
 
 /// Prepares a song: `lyrics` is its .lrc text ("": none).
@@ -201,6 +208,7 @@ pub fn prepare(ffmpeg: &str, path: &str, lyrics: &str, stop: &AtomicBool, progre
         None => pitch::track(&parts.voice, separate::VOICE_RATE),
     };
     let flux = melody::flux(&parts.voice);
+    let tone = singer::tone(&line, &parts.voice);
     progress(0.53);
     let odds = singer::odds(listener(), &line, &parts.voice, &little, &song, stop);
     if stop.load(Ordering::Relaxed) {
@@ -208,7 +216,7 @@ pub fn prepare(ffmpeg: &str, path: &str, lyrics: &str, stop: &AtomicBool, progre
     }
     progress(0.65);
     let listen = reader().map(|r| |lines: &[(f64, f64, String)]| r.words(&little, lines, stop, &|p| progress(0.65 + 0.35 * p)));
-    let (melody, lines) = sung(&line, &flux, &odds, lyrics, length, listen.as_ref().map(|l| l as &words::Listen));
+    let (melody, lines) = sung(&line, &flux, &odds, &tone, lyrics, length, listen.as_ref().map(|l| l as &words::Listen));
     let pages = screen::pages(&melody, &lines);
     Ok(Song { mask: parts.mask, melody, lines, pages })
 }
@@ -436,7 +444,7 @@ impl Karaoke {
         self.mic = Some(Mic::open(&self.settings.microphone, &output, self.settings.myself / 100.0, move |when, h| {
             let Some(at) = lock(&shared.clock).song(when) else { return };
             let key = shared.key.load(Ordering::Relaxed) as f32;
-            hear(&mut lock(&shared.sung), Sung { at, pitch: h.pitch.map(|p| p - key), level: h.level });
+            hear(&mut lock(&shared.sung), Sung { at, pitch: h.pitch.map(|p| p - key), other: h.other.map(|p| p - key), level: h.level });
         }));
     }
 
@@ -1084,7 +1092,7 @@ mod tests {
 
     #[test]
     fn going_back_in_the_song_forgets_what_was_sung_after() {
-        let s = |at: f64| Sung { at, pitch: None, level: -20.0 };
+        let s = |at: f64| Sung { at, pitch: None, other: None, level: -20.0 };
         let mut sung = vec![];
         for at in [1.0, 1.1, 1.2, 1.3, 0.5, 1.1] {
             hear(&mut sung, s(at));
@@ -1107,9 +1115,9 @@ mod tests {
         };
         let line = pitch::Line { pitch: (0..n).map(|f| part(at(f)).map(|p| p.0)).collect(), faint: vec![None; n], level: vec![-20.0; n], sure: vec![] };
         let odds: Vec<f32> = (0..n).map(|f| part(at(f)).map_or(0.0, |p| p.1)).collect();
-        let flux = vec![0.0; n];
+        let (flux, tone) = (vec![0.0; n], vec![0.7; n]);
         for lyrics in ["", "[00:01.00]Sing it to me now\n[00:10.00]And again once more"] {
-            let (m, lines) = sung(&line, &flux, &odds, lyrics, 14.0, None);
+            let (m, lines) = sung(&line, &flux, &odds, &tone, lyrics, 14.0, None);
             let heights: Vec<i32> = m.notes.iter().map(|n| n.semitone).collect();
             assert_eq!(heights, [60, 62, 60], "{lyrics:?} {:?}", m.notes);
             assert!((m.notes[1].end - 4.0).abs() < 0.1, "{:?}", m.notes);
@@ -1117,7 +1125,7 @@ mod tests {
             assert!(lines.first().is_none_or(|l| (l.end - 4.0).abs() < 0.2), "{lines:?}");
         }
         // without the listening network everything the voice holds is there
-        let (m, _) = sung(&line, &flux, &vec![0.0; n], "", 14.0, None);
+        let (m, _) = sung(&line, &flux, &vec![0.0; n], &tone, "", 14.0, None);
         assert!(m.notes.iter().any(|n| n.semitone > 70));
     }
 
@@ -1136,12 +1144,33 @@ mod tests {
             sure: vec![],
         };
         let odds: Vec<f32> = (0..n).map(|f| if clear(at(f)).is_some() { 3.0 } else { 0.0 }).collect();
-        let (m, lines) = sung(&line, &vec![0.0; n], &odds, "[00:01.00]Sing it to me now\n[00:05.00]And again once more\n[00:07.50]", 14.0, None);
+        let (m, lines) = sung(&line, &vec![0.0; n], &odds, &vec![1.0; n], "[00:01.00]Sing it to me now\n[00:05.00]And again once more\n[00:07.50]", 14.0, None);
         assert_eq!(lines.len(), 2);
         let heights: Vec<i32> = m.notes.iter().map(|n| n.semitone).collect();
         assert_eq!(heights, [60, 64], "{:?}", m.notes);
         assert!((m.notes[1].start - 5.0).abs() < 0.1 && (m.notes[1].end - 7.0).abs() < 0.1, "{:?}", m.notes);
         assert!((m.sung(2.0, 6.0) - 3.0).abs() < 0.1 && m.sung(8.0, 14.0) == 0.0, "{}", m.sung(2.0, 6.0));
+    }
+
+    #[test]
+    fn a_shout_is_a_note_that_is_not_sure() {
+        let step = pitch::seconds(1, separate::VOICE_RATE);
+        let n = (10.0 / step) as usize;
+        let at = |f: usize| f as f64 * step;
+        // shouted at the end of the first line, and all through the second one
+        let part = |t: f64| match t {
+            t if (1.0..3.0).contains(&t) => Some((60.0, true)),
+            t if (3.1..3.8).contains(&t) => Some((67.0, false)),
+            t if (6.0..8.0).contains(&t) => Some((64.0, false)),
+            _ => None,
+        };
+        let of = |sung: f32, shouted: f32| (0..n).map(|f| part(at(f)).map_or(0.0, |p| if p.1 { sung } else { shouted })).collect::<Vec<f32>>();
+        let pitch: Vec<Option<f32>> = (0..n).map(|f| part(at(f)).map(|p| p.0)).collect();
+        let line = pitch::Line { faint: pitch.clone(), pitch, level: vec![-20.0; n], sure: of(0.9, 0.3) };
+        let (m, lines) = sung(&line, &vec![0.0; n], &of(3.0, 2.0), &of(0.7, 0.2), "[00:01.00]Sing it to me now\n[00:06.00]And shout\n[00:08.50]", 10.0, None);
+        assert_eq!(lines.len(), 2);
+        assert_eq!(m.notes.iter().map(|n| n.semitone).collect::<Vec<_>>(), [60, 67, 64], "{:?}", m.notes);
+        assert!(m.notes[0].sure > 0.95 && m.notes[1].sure < 0.5 && m.notes[2].sure < 0.5, "{:?}", m.notes);
     }
 
     #[test]
