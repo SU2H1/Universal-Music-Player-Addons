@@ -222,10 +222,11 @@ pub struct Live {
     floor: f32,
 }
 
-/// One frame of the microphone: its pitch, how loud it is, and how many samples ago its middle was.
+/// One frame of the microphone: its pitch, that of a second voice beside it, how loud it is, and how many samples ago its middle was.
 #[derive(Clone, Copy, Debug)]
 pub struct Heard {
     pub pitch: Option<f32>,
+    pub other: Option<f32>,
     pub level: f32,
     pub ago: usize,
 }
@@ -253,17 +254,17 @@ impl Live {
                 let level = level(&sound[middle - STEP..middle + STEP]);
                 // the floor falls at once and rises slowly (about 3 dB a second)
                 self.floor = if level < self.floor { level } else { (self.floor + 0.035).min(level) }.clamp(-90.0, -45.0);
-                let pitch = if level > (self.floor + 9.0).max(-58.0) {
+                let (pitch, other) = if level > (self.floor + 9.0).max(-58.0) {
                     let guesses = self.yin.guesses(&sound[middle - FRAME / 2..middle + FRAME / 2]);
                     match &heights {
-                        Some(h) => h[f].map(|h| exactly(h, &guesses)),
-                        None => alone(&guesses, self.last),
+                        Some(h) => (h[f].map(|h| exactly(h.0, &guesses)), h[f].and_then(|h| h.1)),
+                        None => (alone(&guesses, self.last), None),
                     }
                 } else {
-                    None
+                    (None, None)
                 };
                 self.last = pitch;
-                out.push(Heard { pitch, level, ago: self.kept.len() - done - middle });
+                out.push(Heard { pitch, other, level, ago: self.kept.len() - done - middle });
             }
             done += TOGETHER * STEP;
         }

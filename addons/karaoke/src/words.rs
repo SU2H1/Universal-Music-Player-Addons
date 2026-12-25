@@ -7,7 +7,7 @@
 //! Lines whose times are wrong in the file are put right first (`align.rs`).
 
 use crate::align::{self, Timed};
-use crate::melody::Melody;
+use crate::melody::{Melody, Note};
 use crate::readings::{is_kana, is_kanji, plain, Dictionary, Run};
 
 #[derive(Clone, Debug, PartialEq)]
@@ -249,6 +249,23 @@ impl Voice<'_> {
         (a..b).rev().find(|f| self.0.active[*f]).map_or(from, |f| (f + 1) as f64 * self.0.step)
     }
 
+    /// Where the sound that begins about here ends, at the latest at `to`: at the first silence
+    /// that is longer than a consonant.
+    fn stops(&self, from: f64, to: f64) -> f64 {
+        const PAUSE_S: f64 = 0.5;
+        let (a, b) = (self.frame(from), self.frame(to));
+        let mut last = from + 0.3;
+        for f in a..b {
+            let t = f as f64 * self.0.step;
+            if self.0.active[f] {
+                last = last.max(t + self.0.step);
+            } else if t - last > PAUSE_S {
+                return last.min(to);
+            }
+        }
+        to
+    }
+
     fn heard(&self, from: f64, to: f64) -> f64 {
         self.0.active[self.frame(from).min(self.frame(to))..self.frame(to)].iter().filter(|a| **a).count() as f64 * self.0.step
     }
@@ -436,11 +453,29 @@ pub fn lines(lrc: &str, dictionary: Option<&Dictionary>, melody: &Melody, heard:
     }).unzip();
     let mut said = vec![Said::new(); drafts.len()];
     if let Some(listen) = listen {
-        for (i, s) in known.into_iter().zip(listen(&asked)) {
+        for ((i, mut s), a) in known.into_iter().zip(listen(&asked)).zip(&asked) {
+            // (a bracket or a dash is not heard)
+            let letters: Vec<bool> = a.2.chars().map(char::is_alphanumeric).collect();
+            s.retain(|(at, _)| letters.get(*at) == Some(&true));
             // (the file's time is the better one when both are about the same)
-            let first = s.first().filter(|f| f.0 == 0).map(|f| voice.next(f.1));
-            if let Some(at) = first.filter(|t| (t - drafts[i].start).abs() > OFF) {
-                begin(&mut drafts, i, at);
+            let first = s.first().filter(|f| !letters[..f.0].contains(&true)).map(|f| voice.next(f.1));
+            // (... but when the voice begins with the word after a silence, so does the line)
+            let after_silence = |t: f64| t < drafts[i].start && voice.heard((t - 0.3).max(0.0), t) < 0.05;
+            if let Some(at) = first.filter(|t| (t - drafts[i].start).abs() > OFF || after_silence(*t)) {
+                // (words heard before the file's time, though they have room between it and the
+                // next one: that was something else)
+                let start = drafts[i].start;
+                let later = s.partition_point(|p| p.1 < start);
+                let room = s.get(later).filter(|_| later > 0).is_some_and(|p| {
+                    let mut before = 0;
+                    let weight: f64 = drafts[i].parts[0].1.iter().take_while(|b| { let first = before < p.0; before += b.text.chars().count(); first }).map(|b| b.weight).sum();
+                    p.1 - start > weight * pace
+                });
+                if room {
+                    s.drain(..later);
+                } else {
+                    begin(&mut drafts, i, at);
+                }
             }
             said[i] = s;
         }
@@ -467,11 +502,71 @@ pub fn lines(lrc: &str, dictionary: Option<&Dictionary>, melody: &Melody, heard:
                     start = e;
                 }
             }
+            // (what is heard after a pause behind the last word is not this line any more: a choir,
+            // an instrument)
+            if let Some(p) = pieces.last_mut() {
+                p.end = voice.stops(p.start, p.end);
+            }
             let end = pieces.last().map_or(end, |p| p.end);
             let start = pieces.first().map_or(d.start, |p| p.start);
             Line { start, end, pieces }
         })
         .collect()
+}
+
+/// Another note belongs to the last word of a line when it begins so many seconds after it;
+const SOON: f64 = 0.4;
+/// when it begins so long after it, but follows the note before closely or is held this long;
+const WORD: f64 = 1.0;
+const CLOSE: f64 = 0.15;
+const LONG: f64 = 0.5;
+/// and when it goes on from the note before without a break, but not for ever.
+const JOINED: f64 = 0.02;
+const HELD: f64 = 2.5;
+
+/// How long the first of these notes is held, when its height moves by no more than a tone.
+fn held(notes: &[Note]) -> f64 {
+    let mut end = notes[0].end;
+    for n in &notes[1..] {
+        if n.start - end > JOINED || (n.semitone - notes[0].semitone).abs() > 2 {
+            break;
+        }
+        end = n.end;
+    }
+    end - notes[0].start
+}
+
+/// Ends each line with its last word: what is heard after that (a choir, an instrument, an "ooh"
+/// that is not in the lyrics) is nothing to sing.  A held sound goes on without a break, and may
+/// change its height on the way.
+pub fn finish(lines: &mut [Line], melody: &mut Melody) {
+    let next: Vec<f64> = lines.iter().skip(1).map(|l| l.start - 0.15).chain([f64::MAX]).collect();
+    for (l, next) in lines.iter_mut().zip(next) {
+        let Some(last) = l.pieces.last_mut() else { continue };
+        let notes = &mut melody.notes;
+        let first = notes.partition_point(|n| n.end <= last.start + 0.1);
+        let after = notes.partition_point(|n| n.start < next);
+        // (a word of several syllables is longer)
+        let beats = if last.ruby.is_empty() { syllables(&last.text) } else { beats(&last.ruby) };
+        let more = beats.saturating_sub(1) as f64 * 0.25;
+        let mut end = None;
+        for i in first..after {
+            let n = &notes[i];
+            let since = n.start - last.start - more;
+            let on = since <= SOON || end.is_none_or(|e| {
+                let gap = n.start - e;
+                gap <= JOINED && since <= HELD || since <= WORD && (gap <= CLOSE || held(&notes[i..after]) > LONG)
+            });
+            if !on {
+                notes.drain(i..after);
+                break;
+            }
+            end = Some(n.end);
+        }
+        if let Some(e) = end.map(|e| e.min(next)).filter(|e| *e > last.start + 0.2) {
+            (l.end, last.end) = (e, e);
+        }
+    }
 }
 
 #[cfg(test)]
@@ -578,6 +673,51 @@ mod tests {
         // where nothing was heard the words are laid out as before
         let nothing = |asked: &[(f64, f64, String)]| vec![vec![]; asked.len()];
         assert_eq!(lines(lrc, None, &m, &[], 10.0, Some(&nothing)), lines(lrc, None, &m, &[], 10.0, None));
+    }
+
+    #[test]
+    fn what_was_heard_before_a_lines_time_is_not_its_first_word() {
+        // the last word of the line before is taken for "And", which has all the room it needs
+        // between the file's time and the next word
+        let m = voice(&[1.0], 9.0, 10.0);
+        let lrc = "[00:01.00]Hello my friend\n[00:05.00]And tomorrow";
+        let heard = |second: f64| move |_: &[(f64, f64, String)]| vec![vec![(0, 1.05), (6, 2.0), (9, 3.0)], vec![(0, 4.3), (4, second)]];
+        let l = lines(lrc, None, &m, &[], 10.0, Some(&heard(6.5)));
+        assert!((l[1].start - 5.0).abs() < 0.06, "{l:?}");
+        // without that room the line is early
+        let l = lines(lrc, None, &m, &[], 10.0, Some(&heard(5.05)));
+        assert!((l[1].start - 4.3).abs() < 0.06, "{l:?}");
+    }
+
+    #[test]
+    fn a_line_after_a_silence_begins_with_the_voice() {
+        // the voice comes back at 5.0; the file's time is nearer to a beginning inside the word
+        let mut m = voice(&[1.0, 5.0, 5.2], 7.0, 8.0);
+        let silence = m.active.len() * 3 / 8..m.active.len() * 5 / 8;
+        m.active[silence].fill(false);
+        let heard = |_: &[(f64, f64, String)]| vec![vec![(0, 1.0), (6, 1.6)], vec![(0, 4.95), (5, 5.6)]];
+        let l = lines("[00:01.00]Hello friend\n[00:05.32]Stay here", None, &m, &m.active, 8.0, Some(&heard));
+        assert!((l[1].start - 5.0).abs() < 0.03, "{l:?}");
+    }
+
+    #[test]
+    fn a_line_ends_with_its_last_word() {
+        let line = |start: f64, word: &str| Line { start, end: start + 6.0, pieces: vec![Piece { text: word.into(), ruby: String::new(), start, end: start + 6.0 }] };
+        let ends = |word: &str, notes: &[(f64, f64, i32)]| {
+            let mut m = Melody { notes: notes.iter().map(|n| Note { start: n.0, end: n.1, semitone: n.2, sure: 1.0 }).collect(), ..Default::default() };
+            let mut l = vec![line(1.0, word), line(9.0, "next")];
+            finish(&mut l, &mut m);
+            assert_eq!(l[0].end, l[0].pieces[0].end);
+            (m.notes.len(), l[0].end)
+        };
+        // a choir two seconds after the word is not in the lyrics; the next line keeps its notes
+        assert_eq!(ends("me", &[(1.0, 1.6, 60), (3.0, 3.8, 64), (4.0, 4.5, 65), (9.0, 9.5, 60)]), (2, 1.6));
+        // a held word goes on through its turns
+        assert_eq!(ends("me", &[(1.0, 1.6, 60), (1.6, 2.2, 62), (2.2, 3.4, 60)]), (3, 3.4));
+        // a word of three syllables has a note for each
+        assert_eq!(ends("beautiful", &[(1.0, 1.3, 60), (1.45, 1.7, 62), (1.85, 2.2, 60), (4.0, 4.5, 60)]), (3, 2.2));
+        // where no note was found the line stays as it was
+        assert_eq!(ends("me", &[(9.0, 9.5, 60)]), (1, 7.0));
     }
 
     #[test]

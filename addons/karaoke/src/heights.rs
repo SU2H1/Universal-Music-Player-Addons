@@ -42,7 +42,11 @@ const FAR: f32 = 40.0;
 const WRONG: f32 = 12.0;
 /// ... and in the microphone, where a height that nobody sings (the song from the speakers) is
 /// drawn, and none of it can be weighed against the whole song.
-const SURE_NOW: f32 = 0.5;
+const SURE_NOW: f32 = 0.4;
+/// How much of what it takes for heights another one needs to be a second voice (0 to 1).
+/// (Where the singers of 28 songs are several at once, a microphone that keeps only one of
+/// them has another than the melody half of the time.)
+const TWO: f32 = 0.3;
 /// The moments worked out together, and those before and after them that they depend on.
 const PIECE: usize = 256;
 const AROUND: usize = 11;
@@ -162,6 +166,8 @@ pub struct Moment {
     pub sure: f32,
     /// ... and that it is this one, in whichever octave, and not another (0 to 1)
     pub clear: f32,
+    /// the height of a second voice beside it
+    pub other: Option<f32>,
 }
 
 pub struct Heights {
@@ -262,13 +268,15 @@ impl Heights {
 
     /// The heights at some places of a voice that still goes on (`x`, its last sound, at
     /// `VOICE_RATE`).  They need 0.18 s of it before them and 0.04 s after them.
-    pub fn now(&self, x: &[f32], places: impl Iterator<Item = usize>) -> Vec<Option<f32>> {
+    /// ... Each with the height of a second voice, where there is one.
+    pub fn now(&self, x: &[f32], places: impl Iterator<Item = usize>) -> Vec<Option<(f32, Option<f32>)>> {
         let x = singer::small_voice(x);
         // (the first moment whose spectra have all their sound)
         let first = SPECTRA[1] / 2 / HOP;
         let heard = self.hear(self.spectra(&x, first, (x.len() / HOP + 1).max(first)));
         let track = moments(&heard.into_iter().map(|(likely, any)| (likely, odds(any))).collect::<Vec<_>>());
-        places.map(|p| between(&track, p as f64 / VOICE_RATE as f64 * RATE as f64 / HOP as f64 - first as f64, SURE_NOW)).collect()
+        let heard = |at: f64| Some((between(&track, at, SURE_NOW)?, track.get(at.round() as usize).and_then(|m| m.other)));
+        places.map(|p| heard(p as f64 / VOICE_RATE as f64 * RATE as f64 / HOP as f64 - first as f64)).collect()
     }
 
     /// For each moment of `x` how likely each height is, and how sure it is (0 to 1) that there
@@ -307,7 +315,7 @@ fn odds(x: f32) -> f32 {
 
 /// The voice in what the network heard.
 fn moments(heard: &[(Vec<f32>, f32)]) -> Track {
-    path(heard).into_iter().zip(heard).map(|(step, (likely, sure))| Moment { height: height(likely, step), sure: *sure, clear: clear(likely, step) }).collect()
+    path(heard).into_iter().zip(heard).map(|(step, (likely, sure))| Moment { height: height(likely, step), sure: *sure, clear: clear(likely, step), other: other(likely, step) }).collect()
 }
 
 /// The height at a place between two moments, where it is more than `least` sure that there is one.
@@ -388,6 +396,24 @@ fn clear(likely: &[f32], step: usize) -> f32 {
     odds(here - elsewhere)
 }
 
+/// The height of a second voice in a moment whose first one has the height of this step: the
+/// likeliest that is another note, where enough speaks for it.
+fn other(likely: &[f32], step: usize) -> Option<f32> {
+    let apart = |a: usize, b: usize| {
+        let d = (semitone(hz(a)) - semitone(hz(b))).rem_euclid(12.0);
+        d.min(12.0 - d)
+    };
+    let second = (0..likely.len()).filter(|s| SUNG.contains(&hz(*s)) && apart(*s, step) > 1.5).max_by(|a, b| likely[*a].total_cmp(&likely[*b]))?;
+    let most = likely.iter().copied().fold(f32::MIN, f32::max);
+    let (mut here, mut all) = (0.0, 0.0);
+    for (s, l) in likely.iter().enumerate() {
+        let l = (l - most).exp();
+        all += l;
+        here += if apart(s, second) < 1.0 { l } else { 0.0 };
+    }
+    (here > TWO * all).then(|| height(likely, second))
+}
+
 /// The height at a step of a moment: between the steps, by how likely those next to it are.
 fn height(likely: &[f32], step: usize) -> f32 {
     let (mut sum, mut all) = (0.0, 0.0);
@@ -461,6 +487,24 @@ mod tests {
         let steps = path(&heard);
         assert!(steps[..60].iter().all(|s| *s == held) && steps[60..].iter().all(|s| *s == next), "{steps:?}");
         assert!(path(&[]).is_empty());
+    }
+
+    #[test]
+    fn a_second_voice_is_heard_beside_the_first() {
+        let step = |note: f32| (0..STEPS).min_by(|a, b| (semitone(hz(*a)) - note).abs().total_cmp(&(semitone(hz(*b)) - note).abs())).unwrap();
+        let both = |second: Option<(f32, f32)>| {
+            let mut likely = vec![-15.0f32; STEPS];
+            likely[step(60.0)] = 0.0;
+            if let Some((note, much)) = second {
+                likely[step(note)] = much;
+            }
+            other(&likely, step(60.0))
+        };
+        assert!(both(Some((64.0, -0.2))).is_some_and(|p| (p - 64.0).abs() < 0.3));
+        // not where little speaks for it, nor for an octave or a trembling of the first
+        for nothing in [None, Some((64.0, -2.0)), Some((72.0, -0.1)), Some((61.0, -0.1))] {
+            assert_eq!(both(nothing), None, "{nothing:?}");
+        }
     }
 
     #[test]

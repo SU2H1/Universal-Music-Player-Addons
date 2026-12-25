@@ -1,5 +1,21 @@
 # Karaoke
 
+## 1.6.1
+
+**The words are right after a part without lyrics.** After **Skip instrumental** the lyrics could run beside the singer for a line or two. The skip itself was exact; the lyrics file had those lines up to about 0.8 of a second late, so their first word was looked for after it had been sung. The add-on now sees that the first words of a line are missing there and looks for them a little earlier, but never in the line before. A word that is only heard before the line's time, although there is room for it after that, no longer pulls the line forward, and a line after a silence begins when the voice does. Your lyrics file is not changed.
+
+**No bars where there are no words.** Each line now ends with its last word: what follows it, a choir, an instrument or an "ooh" that is not in the lyrics, gives no bars to sing any more. A held last word keeps its bars for as long as it is held. In 28 songs with measured word times, the bars with no word near them are down from 64 to 24 seconds of 45 minutes, and most of these are held words.
+
+**Your voice is heard better.** The original singers of 28 songs, singing their own song, now get 92 % of their notes, before it was 87 %. With noise in the room it is 92 % too (before 88 %), and with the music from the speakers in the microphone 90 % (before 84 %). In 54 other songs it is 92 % as well.
+
+- Where two voices sing at once, or a choir, the microphone now follows both, and the one that is on the bar counts.
+- A quiet or rough voice is heard sooner.
+- A bar whose height is uncertain, because the singer raps or shouts there or an instrument is in the way, counts little in your score. The add-on now also knows this from how clear the tone of the singer is.
+
+The same voices a little out of tune get 90 points on average (before 86), clearly out of tune 83 (before 78), and the wrong song still 8.
+
+It needs Universal Music Player 2.50.0 or later.
+
 ## 1.6.0
 
 **Your voice is heard better.** This was the main reason why the judging felt strict. The add-on found the height of your voice with a method that needs a clear voice in a quiet room; where a voice was breathy, the room noisy or the music in the microphone, it heard nothing for a part of the time, and the bars stayed dark although you sang them right. The microphone now goes through the same small network that reads the melody of the song (SwiftF0). The original singers of 28 songs, singing their own song, now get 87 % of their notes, before it was 69 %. With noise in the room it is 88 % (before 63 %), and with the music from the speakers in the microphone 84 % (before 54 %). A part of a processor core (about a tenth) works for this while you sing. The sound still stays on this computer.

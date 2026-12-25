@@ -6,6 +6,7 @@
 use std::sync::atomic::AtomicBool;
 
 use crate::ear::{self, Ear};
+use crate::melody::Note;
 use crate::pitch::{seconds, Line, STEP};
 use crate::separate::VOICE_RATE;
 use crate::wave;
@@ -161,6 +162,60 @@ fn weigh(clues: Clues) -> f32 {
     (clues.iter().zip(WEIGHTS).map(|(c, w)| c * w).sum::<f32>() + OTHERWISE).clamp(-MOST, MOST)
 }
 
+/// How clear the tone of `voice` is in each frame of its line: the part of its sound that lies at
+/// the harmonics of its height (0 to 1).  Rap, shouts and drums have little of it.
+pub fn tone(line: &Line, voice: &[f32]) -> Vec<f32> {
+    const N: usize = 2048;
+    /// how far from a harmonic still counts, in bins
+    const WIDE: usize = 1;
+    let mut fft = wave::Fft::new(N);
+    let window = wave::hann(N);
+    let bin = |hz: f32| hz * N as f32 / VOICE_RATE as f32;
+    let (low, high) = (bin(86.0) as usize, bin(5000.0) as usize);
+    let (mut frame, mut bins) = (vec![0.0f32; N], vec![wave::C32::default(); N / 2 + 1]);
+    let power = |bins: &[wave::C32]| bins.iter().map(|c| c.norm_sqr()).sum::<f32>();
+    (0..line.pitch.len())
+        .map(|f| {
+            let Some(height) = line.pitch[f].or(line.faint.get(f).copied().flatten()) else { return 0.0 };
+            for (i, (v, w)) in frame.iter_mut().zip(&window).enumerate() {
+                *v = (f * STEP + i).checked_sub(N / 2).and_then(|at| voice.get(at)).copied().unwrap_or(0.0) * w;
+            }
+            fft.forward(&mut frame, &mut bins);
+            let first = bin(440.0 * 2f32.powf((height - 69.0) / 12.0));
+            let (mut here, mut taken) = (0.0f32, 3);
+            for harmonic in (1..=12).map(|h| (first * h as f32).round() as usize).take_while(|b| *b < high) {
+                // (each bin once, where the harmonics are close)
+                let from = (harmonic - WIDE).max(taken + 1);
+                here += power(&bins[from.min(harmonic + WIDE + 1)..=harmonic + WIDE]);
+                taken = harmonic + WIDE;
+            }
+            let all = power(&bins[low..high]);
+            (here / (all + 1e-9)).min(1.0)
+        })
+        .collect()
+}
+
+/// Makes `Note::sure` how sure it is that a singer sings the note at this height: by how sure
+/// the network is of it, how long it is, the `odds()` that it is the singer, and its `tone()`.
+/// (What each counts is from 84 songs whose singer was also recorded alone.)
+pub fn trust(notes: &mut [Note], line: &Line, odds: &[f32], tone: &[f32]) {
+    let step = seconds(1, VOICE_RATE);
+    // (without the listening network it is taken to be the singer)
+    let unknown = odds.iter().all(|o| *o == 0.0);
+    for n in notes {
+        let frame = |at: f64| ((at / step).round() as usize).min(line.pitch.len());
+        let mine = frame(n.start)..frame(n.end);
+        let mean = |x: &[f32], of: &dyn Fn(usize) -> bool| {
+            let (sum, all) = mine.clone().filter(|f| of(*f)).filter_map(|f| x.get(f)).fold((0.0, 0.0f32), |(s, n), x| (s + x, n + 1.0));
+            sum / all.max(1.0)
+        };
+        let odd = if unknown { 4.0 } else { mean(odds, &|_| true) };
+        let tone = mean(tone, &|f| line.pitch[f].is_some() || line.faint.get(f).is_some_and(Option::is_some));
+        let x = 2.4 * n.sure + 0.083 * (n.length().clamp(0.05, 2.0) as f32).ln() + 0.523 * odd + 5.35 * tone - 3.87;
+        n.sure = 1.0 / (1.0 + (-x).exp());
+    }
+}
+
 /// What the odds of this song's voice lack against those of most singers: `begins` are the
 /// seconds at which the lyrics' lines begin, where the singer must be heard (empty without
 /// lyrics: then only a song with next to no singing lacks anything).
@@ -281,6 +336,35 @@ mod tests {
         odds.iter_mut().filter(|o| **o == -3.0).for_each(|o| *o = 4.0);
         assert_eq!([unlike(&odds, &[2.0, 13.0]), unlike(&odds, &[])], [0.0, 0.0]);
         assert_eq!(unlike(&[0.0; 900], &[1.0]), 0.0);
+    }
+
+    #[test]
+    fn a_sung_note_is_trusted_and_a_shout_is_not() {
+        // one second sung, one second of a rough voice without a height of its own
+        let mut noise = 7u32;
+        let x: Vec<f32> = (0..2 * VOICE_RATE)
+            .map(|i| {
+                noise = noise.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+                let t = i as f64 / VOICE_RATE as f64;
+                let at = std::f64::consts::TAU * 220.0 * t;
+                if t < 1.0 { (0.2 * at.sin() + 0.1 * (2.0 * at).sin() + 0.1 * (3.0 * at).sin()) as f32 } else { (noise >> 16) as f32 / 65536.0 - 0.5 }
+            })
+            .collect();
+        let n = x.len() / STEP;
+        let line = Line { pitch: vec![Some(57.0); n], faint: vec![], level: vec![-20.0; n], sure: vec![] };
+        let tone = tone(&line, &x);
+        assert!(tone[frames(0.5)] > 0.9 && tone[frames(1.5)] < 0.3, "{} {}", tone[frames(0.5)], tone[frames(1.5)]);
+        let trusted = |sure: f32, odds: f32| {
+            let mut notes = [(0.2, 0.7), (1.2, 1.7)].map(|(start, end)| Note { start, end, semitone: 57, sure });
+            trust(&mut notes, &line, &vec![odds; n], &tone);
+            notes.map(|n| n.sure)
+        };
+        let [sung, shout] = trusted(0.7, 4.0);
+        assert!(sung > 0.95 && shout < 0.75, "{sung} {shout}");
+        // less, where the network is not sure or an instrument is more likely; and no odds at
+        // all are no reason to doubt
+        assert!(trusted(0.2, 4.0)[0] < sung && trusted(0.7, -3.0)[0] < sung);
+        assert_eq!(trusted(0.7, 0.0)[0], sung);
     }
 
     #[test]
