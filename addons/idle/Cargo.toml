@@ -1,0 +1,21 @@
+[package]
+name = "ump-addon-idle"
+description = "Idle screen, an add-on for Universal Music Player: a fireplace, or your own picture or video, with a clock, a timer, the song and its lyrics, when a song plays and nobody uses the player."
+version = "1.0.0"
+license.workspace = true
+repository.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish = false
+
+[package.metadata.addon]
+player = "2.52.0"   # the first version that tells an add-on when nobody uses the player
+
+[lib]
+name = "ump_idle"
+crate-type = ["cdylib"]
+
+[dependencies]
+ump-addon.workspace = true
+# the local time and date (MIT/Apache)
+chrono = { version = "0.4", default-features = false, features = ["clock"] }
