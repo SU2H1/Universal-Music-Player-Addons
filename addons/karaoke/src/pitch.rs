@@ -2,6 +2,7 @@
 //! Fourier transform, for the song's own voice (`track()`, which looks at the whole song) and
 //! for the microphone (`Live`, which hears one piece after the other).
 
+use crate::heights::Heights;
 use crate::wave::{Fft, C32};
 
 /// The samples between two pitches: 11.6 ms at 22,050 Hz.
@@ -109,6 +110,8 @@ pub struct Line {
     /// the pitches and, where there is none, what may be one (of a voice that hardly has any)
     pub faint: Vec<Option<f32>>,
     pub level: Vec<f32>,
+    /// how sure each height is (0 to 1; empty: not known)
+    pub sure: Vec<f32>,
 }
 
 /// How loud `x` is at each `STEP`.
@@ -202,12 +205,17 @@ pub fn track(x: &[f32], rate: u32) -> Line {
         }
         state = from[f][state] as usize;
     }
-    Line { faint: pitch.clone(), pitch, level: levels }
+    Line { faint: pitch.clone(), pitch, level: levels, sure: vec![] }
 }
 
-/// The microphone's line, a frame at a time.
+/// The microphone's line, some frames at a time.  YIN alone hears a clear voice in a quiet room;
+/// of a breathy one, or with noise or the song from the speakers in it, it misses a quarter to a
+/// half.  So the network says whether there is a voice and about how high, and YIN how high
+/// exactly, trembling and all, where it hears the same.
 pub struct Live {
     yin: Yin,
+    heights: Option<&'static Heights>,
+    /// the last sound: the next frame's middle is `BEFORE` samples into it
     kept: Vec<f32>,
     last: Option<f32>,
     /// the room without a voice, in dB
@@ -222,42 +230,64 @@ pub struct Heard {
     pub ago: usize,
 }
 
+/// The samples that `Live` keeps before a frame's middle and waits for after it, and the frames it
+/// works out together.
+const BEFORE: usize = 16 * STEP;
+const AFTER: usize = 900;
+const TOGETHER: usize = 3;
+
 impl Live {
-    pub fn new(rate: u32) -> Live {
-        Live { yin: Yin::new(rate), kept: vec![], last: None, floor: -60.0 }
+    pub fn new(rate: u32, heights: Option<&'static Heights>) -> Live {
+        Live { yin: Yin::new(rate), heights, kept: vec![0.0; BEFORE], last: None, floor: -60.0 }
     }
 
     /// More sound (`x` at the line's rate); the frames that are whole now.
     pub fn hear(&mut self, x: &[f32]) -> Vec<Heard> {
         self.kept.extend_from_slice(x);
         let mut out = vec![];
-        let mut at = 0;
-        while self.kept.len() - at >= FRAME {
-            let frame = &self.kept[at..at + FRAME];
-            let level = level(&frame[FRAME / 2 - STEP..FRAME / 2 + STEP]);
-            // the floor falls at once and rises slowly (about 3 dB a second)
-            self.floor = if level < self.floor { level } else { (self.floor + 0.035).min(level) }.clamp(-90.0, -45.0);
-            let near = self.last;
-            let pitch = if level > (self.floor + 9.0).max(-58.0) {
-                let g = self.yin.guesses(frame);
-                // keep to the voice of the frame before where it is the clearer one (a height an
-                // octave or two below repeats itself just as well, so it must be better)
-                let first = g.first().copied().filter(|g| g.rough < 0.22);
-                let same = near.and_then(|n| g.iter().find(|g| (g.semitone - n).abs() < 1.5 && g.rough < 0.3));
-                match (first, same) {
-                    (Some(f), Some(s)) if s.rough + 0.01 < f.rough => Some(s.semitone),
-                    (Some(f), _) => Some(f.semitone),
-                    (None, s) => s.map(|s| s.semitone),
-                }
-            } else {
-                None
-            };
-            self.last = pitch;
-            out.push(Heard { pitch, level, ago: self.kept.len() - at - FRAME / 2 });
-            at += STEP;
+        let mut done = 0;
+        while let Some(sound) = self.kept.get(done..done + BEFORE + (TOGETHER - 1) * STEP + AFTER) {
+            let middles = (0..TOGETHER).map(|f| BEFORE + f * STEP);
+            let heights = self.heights.map(|h| h.now(sound, middles.clone()));
+            for (f, middle) in middles.enumerate() {
+                let level = level(&sound[middle - STEP..middle + STEP]);
+                // the floor falls at once and rises slowly (about 3 dB a second)
+                self.floor = if level < self.floor { level } else { (self.floor + 0.035).min(level) }.clamp(-90.0, -45.0);
+                let pitch = if level > (self.floor + 9.0).max(-58.0) {
+                    let guesses = self.yin.guesses(&sound[middle - FRAME / 2..middle + FRAME / 2]);
+                    match &heights {
+                        Some(h) => h[f].map(|h| exactly(h, &guesses)),
+                        None => alone(&guesses, self.last),
+                    }
+                } else {
+                    None
+                };
+                self.last = pitch;
+                out.push(Heard { pitch, level, ago: self.kept.len() - done - middle });
+            }
+            done += TOGETHER * STEP;
         }
-        self.kept.drain(..at);
+        self.kept.drain(..done);
         out
+    }
+}
+
+/// The height that the network heard, as exactly as YIN heard it.
+fn exactly(height: f32, guesses: &[Guess]) -> f32 {
+    let near = guesses.iter().filter(|g| g.rough < 0.3).map(|g| g.semitone).min_by(|a, b| (a - height).abs().total_cmp(&(b - height).abs()));
+    near.filter(|n| (n - height).abs() < 1.0).unwrap_or(height)
+}
+
+/// The height by YIN alone, after the one of the frame before (`last`).
+fn alone(guesses: &[Guess], last: Option<f32>) -> Option<f32> {
+    // keep to the voice of the frame before where it is the clearer one (a height an octave or
+    // two below repeats itself just as well, so it must be better)
+    let first = guesses.first().filter(|g| g.rough < 0.22);
+    let same = last.and_then(|n| guesses.iter().find(|g| (g.semitone - n).abs() < 1.5 && g.rough < 0.3));
+    match (first, same) {
+        (Some(f), Some(s)) if s.rough + 0.01 < f.rough => Some(s.semitone),
+        (Some(f), _) => Some(f.semitone),
+        (None, s) => s.map(|s| s.semitone),
     }
 }
 
@@ -294,7 +324,7 @@ pub mod tests {
         };
         let x = sing(22_050, 2.5, tune);
         let l = track(&x, 22_050);
-        let mut live = Live::new(22_050);
+        let mut live = Live::new(22_050, crate::heights());
         let mut heard = vec![];
         for (i, c) in x.chunks(441).enumerate() {
             heard.extend(live.hear(c).iter().map(|h| (((i * 441 + c.len() - h.ago) as f64) / 22_050.0, h.pitch)));
@@ -321,5 +351,30 @@ pub mod tests {
         let wrong: Vec<_> = wrong.collect();
         assert!(wrong.is_empty(), "{wrong:?}");
         assert!(heard.len() > 150);
+    }
+
+    /// A voice in a loud room: YIN alone loses most of it.
+    #[cfg(karaoke_data)]
+    #[test]
+    fn the_microphone_hears_a_voice_in_noise() {
+        let mut dice = 7u32;
+        let mut noise = || {
+            (dice, _) = dice.wrapping_mul(1_664_525).overflowing_add(1_013_904_223);
+            dice as f32 / u32::MAX as f32 - 0.5
+        };
+        let x: Vec<f32> = sing(22_050, 3.0, |t| (0.5..2.5).contains(&t).then_some(if t < 1.5 { 57.0 } else { 62.0 })).into_iter().map(|v| v + noise() * 0.5).collect();
+        let share = |heights: Option<&'static Heights>| {
+            let mut live = Live::new(22_050, heights);
+            let mut heard = vec![];
+            for (i, c) in x.chunks(441).enumerate() {
+                heard.extend(live.hear(c).iter().map(|h| (((i * 441 + c.len() - h.ago) as f64) / 22_050.0, h.pitch)));
+            }
+            let sung: Vec<_> = heard.iter().filter(|h| (0.6..1.4).contains(&h.0) || (1.6..2.4).contains(&h.0)).collect();
+            let quiet = heard.iter().filter(|h| (0.05..0.4).contains(&h.0) && h.1.is_some()).count();
+            assert!(sung.len() > 130 && quiet < 3, "{} {quiet}", sung.len());
+            sung.iter().filter(|h| h.1.is_some_and(|p| (p - if h.0 < 1.5 { 57.0 } else { 62.0 }).abs() < 0.3)).count() as f32 / sung.len() as f32
+        };
+        let (alone, both) = (share(None), share(crate::heights()));
+        assert!(alone < 0.6 && both > 0.95, "{alone} {both}");
     }
 }

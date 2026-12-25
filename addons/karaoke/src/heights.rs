@@ -9,6 +9,7 @@ use realfft::RealFftPlanner;
 
 use crate::pitch::{self, semitone, Line};
 use crate::separate::VOICE_RATE;
+use crate::singer;
 
 /// The network hears mono sound at this rate, and gives a height for each `HOP` samples.
 pub const RATE: u32 = 16_000;
@@ -39,6 +40,9 @@ const FREE: f32 = 1.1;
 const LEAP: f32 = 8.0;
 const FAR: f32 = 40.0;
 const WRONG: f32 = 12.0;
+/// ... and in the microphone, where a height that nobody sings (the song from the speakers) is
+/// drawn, and none of it can be weighed against the whole song.
+const SURE_NOW: f32 = 0.5;
 /// The moments worked out together, and those before and after them that they depend on.
 const PIECE: usize = 256;
 const AROUND: usize = 11;
@@ -147,8 +151,18 @@ impl Conv {
     }
 }
 
-/// The height of a voice at each `HOP` samples, and how sure it is that there is one (0 to 1).
-pub type Track = Vec<(f32, f32)>;
+/// A voice at each `HOP` samples.
+pub type Track = Vec<Moment>;
+
+#[derive(Clone, Copy, Debug)]
+pub struct Moment {
+    /// its height, as a semitone
+    pub height: f32,
+    /// how sure it is that there is one (0 to 1)
+    pub sure: f32,
+    /// ... and that it is this one, in whichever octave, and not another (0 to 1)
+    pub clear: f32,
+}
 
 pub struct Heights {
     /// for each spectrum and band: the first bin and the weights from there
@@ -243,8 +257,18 @@ impl Heights {
 
     /// The heights of the voice in `x` (at `RATE`), as semitones; empty when stopped.
     pub fn track(&self, x: &[f32], stop: &AtomicBool) -> Track {
-        let heard = self.hear_all(x, stop);
-        path(&heard).into_iter().zip(&heard).map(|(step, (likely, sure))| (height(likely, step), *sure)).collect()
+        moments(&self.hear_all(x, stop))
+    }
+
+    /// The heights at some places of a voice that still goes on (`x`, its last sound, at
+    /// `VOICE_RATE`).  They need 0.18 s of it before them and 0.04 s after them.
+    pub fn now(&self, x: &[f32], places: impl Iterator<Item = usize>) -> Vec<Option<f32>> {
+        let x = singer::small_voice(x);
+        // (the first moment whose spectra have all their sound)
+        let first = SPECTRA[1] / 2 / HOP;
+        let heard = self.hear(self.spectra(&x, first, (x.len() / HOP + 1).max(first)));
+        let track = moments(&heard.into_iter().map(|(likely, any)| (likely, odds(any))).collect::<Vec<_>>());
+        places.map(|p| between(&track, p as f64 / VOICE_RATE as f64 * RATE as f64 / HOP as f64 - first as f64, SURE_NOW)).collect()
     }
 
     /// For each moment of `x` how likely each height is, and how sure it is (0 to 1) that there
@@ -265,7 +289,7 @@ impl Heights {
                     let first = from.saturating_sub(AROUND);
                     let heard = self.hear(self.spectra(x, first, (to + AROUND).min(moments)));
                     for (p, (heights, any)) in piece.iter_mut().zip(heard.into_iter().skip(from - first)) {
-                        *p = (heights, 1.0 / (1.0 + (-any).exp()));
+                        *p = (heights, odds(any));
                     }
                 });
             }
@@ -277,25 +301,36 @@ impl Heights {
     }
 }
 
+fn odds(x: f32) -> f32 {
+    1.0 / (1.0 + (-x).exp())
+}
+
+/// The voice in what the network heard.
+fn moments(heard: &[(Vec<f32>, f32)]) -> Track {
+    path(heard).into_iter().zip(heard).map(|(step, (likely, sure))| Moment { height: height(likely, step), sure: *sure, clear: clear(likely, step) }).collect()
+}
+
+/// The height at a place between two moments, where it is more than `least` sure that there is one.
+fn between(track: &Track, at: f64, least: f32) -> Option<f32> {
+    let part = at.fract() as f32;
+    let of = |i: usize| track.get(i).filter(|t| t.sure > least).map(|t| t.height);
+    match (of(at as usize), of(at as usize + 1)) {
+        (Some(a), Some(b)) if (a - b).abs() < 1.0 => Some(a + (b - a) * part),
+        (a, b) => if part < 0.5 { a } else { b },
+    }
+}
+
 /// The line of `voice` (at `VOICE_RATE`) with the heights of its `track()`.
 pub fn line(voice: &[f32], track: &Track) -> Line {
     let level = pitch::levels(voice);
     let quiet = pitch::quiet(&level);
+    let moment = |f: usize| pitch::seconds(f, VOICE_RATE) * RATE as f64 / HOP as f64;
     let heard = |least: f32| -> Vec<Option<f32>> {
-        let one = |(f, l): (usize, &f32)| {
-            let at = pitch::seconds(f, VOICE_RATE) * RATE as f64 / HOP as f64;
-            let part = at.fract() as f32;
-            let of = |i: usize| track.get(i).filter(|t| t.1 > least).map(|t| t.0);
-            match (of(at as usize), of(at as usize + 1)) {
-                _ if *l < quiet => None,
-                (Some(a), Some(b)) if (a - b).abs() < 1.0 => Some(a + (b - a) * part),
-                (a, b) => if part < 0.5 { a } else { b },
-            }
-        };
-        level.iter().enumerate().map(one).collect()
+        level.iter().enumerate().map(|(f, l)| between(track, moment(f), least).filter(|_| *l >= quiet)).collect()
     };
     let (pitch, faint) = (heard(SURE), heard(FAINT));
-    Line { pitch, faint, level }
+    let sure = (0..level.len()).map(|f| track.get(moment(f).round() as usize).map_or(0.0, |t| t.sure * t.clear)).collect();
+    Line { pitch, faint, level, sure }
 }
 
 /// The height of a step, in Hz.
@@ -339,6 +374,18 @@ fn path(heard: &[(Vec<f32>, f32)]) -> Vec<usize> {
         at = from[at] as usize;
     }
     steps
+}
+
+/// How sure it is that a moment has the height of this step, in whichever octave, and not
+/// another (0 to 1): the likeliest there against the likeliest elsewhere.
+fn clear(likely: &[f32], step: usize) -> f32 {
+    let (mut here, mut elsewhere) = (f32::MIN, f32::MIN);
+    for (other, l) in likely.iter().enumerate() {
+        let apart = (semitone(hz(other)) - semitone(hz(step))).rem_euclid(12.0);
+        let most = if apart.min(12.0 - apart) < 1.0 { &mut here } else { &mut elsewhere };
+        *most = most.max(*l);
+    }
+    odds(here - elsewhere)
 }
 
 /// The height at a step of a moment: between the steps, by how likely those next to it are.
@@ -387,7 +434,7 @@ mod tests {
         // (of three voices at once it takes the likeliest at each moment, `track()` stays with one)
         let likeliest = |likely: &[f32]| (0..STEPS).max_by(|a, b| likely[*a].total_cmp(&likely[*b])).unwrap();
         let heard = network().hear_all(&x, &AtomicBool::new(false));
-        let track: Track = heard.iter().map(|(likely, sure)| (height(likely, likeliest(likely)), *sure)).collect();
+        let track: Vec<(f32, f32)> = heard.iter().map(|(likely, sure)| (height(likely, likeliest(likely)), *sure)).collect();
         assert_eq!(track.len(), 187);
         for (at, height, sure) in [(20, 55.785, 0.931), (40, 57.519, 0.9023), (55, 55.748, 0.9509), (75, 64.423, 0.6767), (90, 64.282, 0.7976), (115, 64.756, 0.6631)] {
             assert!((track[at].0 - height).abs() < 0.02 && (track[at].1 - sure).abs() < 0.005, "{at}: {:?} for {height} {sure}", track[at]);

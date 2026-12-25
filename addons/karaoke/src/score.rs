@@ -33,6 +33,8 @@ pub struct Judged {
     pub marks: Vec<(Technique, f64)>,
     /// each 0 to 1
     pub pitch: f32,
+    /// as `pitch`, with the notes that were nearly hit
+    pub near: f32,
     pub timing: f32,
     pub steady: f32,
     pub expression: f32,
@@ -71,17 +73,30 @@ pub const ON_BAR: f64 = 0.85;
 /// The part of a note that is enough for all of it: a voice takes a moment to arrive, and
 /// nobody holds every note as long as the song's own singer.
 const ENOUGH: f64 = 0.7;
+/// Beside its bar a voice still earns a part of the note's points: nearly all of them next to
+/// it, none so many semitones from the note's height.
+const NEAR: f64 = 1.85;
 
 /// The stretches of a note in which the voice is on its bar: (from, to) in the song's seconds.
 /// `late`: the microphone's delay, still in the times of `sung`.
 pub fn hits(n: &Note, tuning: f32, sung: &[Sung], late: f64) -> Vec<(f64, f64)> {
+    heard(n, tuning, sung, late).0
+}
+
+/// The `hits()` of a note, and what the time beside its bar is worth, in seconds on it.
+fn heard(n: &Note, tuning: f32, sung: &[Sung], late: f64) -> (Vec<(f64, f64)>, f64) {
     let first = |t: f64| sung.partition_point(|s| s.at - late < t);
     let mine = &sung[first(n.start - 0.05)..first(n.end + 0.05)];
     let target = n.semitone as f32 + tuning;
     let mut out: Vec<(f64, f64)> = vec![];
+    let mut near = 0.0;
     for run in mine.split(|s| s.pitch.is_none()).filter(|r| !r.is_empty()) {
         let line: Vec<(f64, f64)> = run.iter().filter_map(|s| s.pitch.map(|p| (s.at - late, off(p, target) as f64))).collect();
-        for (at, _) in calm(&line).into_iter().filter(|p| p.1.abs() <= ON_BAR) {
+        let line = calm(&line);
+        for w in line.windows(2).filter(|w| w[0].0 >= n.start && w[1].0 <= n.end && w[0].1.abs() > ON_BAR) {
+            near += ((NEAR - w[0].1.abs()) / (NEAR - ON_BAR)).max(0.0) * (w[1].0 - w[0].0);
+        }
+        for (at, _) in line.into_iter().filter(|p| p.1.abs() <= ON_BAR) {
             match out.last_mut() {
                 // (a consonant or a slip of a moment does not break the note)
                 Some(l) if at - l.1 < 0.06 => l.1 = at,
@@ -92,7 +107,12 @@ pub fn hits(n: &Note, tuning: f32, sung: &[Sung], late: f64) -> Vec<(f64, f64)> 
     out.iter_mut().for_each(|h| *h = (h.0.max(n.start), h.1.min(n.end)));
     // (a line that only crosses the bar was not on it)
     out.retain(|h| h.1 - h.0 > 0.05);
-    out
+    (out, near)
+}
+
+/// How much a note counts by how sure it is what the singer sings there (`Note::sure`).
+fn counts(sure: f32) -> f32 {
+    ((sure - 0.24) / 0.34).clamp(0.1, 1.0)
 }
 
 /// How far to each side `calm()` looks: about one whole tremble of a voice.
@@ -306,7 +326,7 @@ pub fn judge(melody: &Melody, sung: &[Sung], late: f64, now: f64) -> Judged {
     let line = stretches(&sung);
     out.marks = techniques(melody, &line);
     let first = |t: f64| sung.partition_point(|s| s.at < t);
-    let (mut hit, mut all) = (0.0f32, 0.0f32);
+    let (mut hit, mut nearly, mut all, mut seconds) = (0.0f32, 0.0f32, 0.0f32, 0.0f64);
     let mut parts = [(0.0f32, 0.0f32); SECTIONS];
     let mut begins: Vec<f64> = vec![];
     let (mut steady, mut long) = (0.0f32, 0.0f32);
@@ -318,15 +338,19 @@ pub fn judge(melody: &Melody, sung: &[Sung], late: f64, now: f64) -> Judged {
         let target = n.semitone as f32 + melody.tuning;
         let mine = &sung[first(n.start - 0.05)..first(n.end + 0.05)];
         let done = ((now - late - n.start) / n.length()).clamp(0.0, 1.0);
-        let right: f64 = hits(n, melody.tuning, &sung, 0.0).iter().map(|h| h.1 - h.0).sum();
-        let h = (right / (n.length() * done * ENOUGH).max(0.01)).min(1.0) as f32;
+        let (on, near) = heard(n, melody.tuning, &sung, 0.0);
+        let on: f64 = on.iter().map(|h| h.1 - h.0).sum();
+        let part = |right: f64| (right / (n.length() * done * ENOUGH).max(0.01)).min(1.0) as f32;
+        let h = part(on);
         out.notes[i] = Some(h);
         if done < 1.0 {
             continue;
         }
-        let w = n.length().clamp(0.12, 1.2) as f32;
+        let w = n.length().clamp(0.12, 1.2) as f32 * counts(n.sure);
         hit += h * w;
+        nearly += part(on + near) * w;
         all += w;
+        seconds += n.length();
         let p = &mut parts[section(&melody.notes, (n.start + n.end) / 2.0)];
         p.0 += h * w;
         p.1 += w;
@@ -370,7 +394,7 @@ pub fn judge(melody: &Melody, sung: &[Sung], late: f64, now: f64) -> Judged {
     if all <= 0.0 {
         return out;
     }
-    out.pitch = hit / all;
+    (out.pitch, out.near) = (hit / all, nearly / all);
     for (s, (h, a)) in out.sections.iter_mut().zip(parts) {
         *s = (a > 0.0).then(|| h / a);
     }
@@ -378,7 +402,9 @@ pub fn judge(melody: &Melody, sung: &[Sung], late: f64, now: f64) -> Judged {
         begins.sort_by(f64::total_cmp);
         // (what is late in every note is the way through the air and the cable)
         let usual = begins[begins.len() / 2].clamp(-0.12, 0.12);
-        out.timing = begins.iter().map(|b| (1.0 - ((b - usual).abs() - 0.08) / 0.25).clamp(0.0, 1.0)).sum::<f64>() as f32 / begins.len() as f32;
+        let timing = begins.iter().map(|b| (1.0 - ((b - usual).abs() - 0.08) / 0.25).clamp(0.0, 1.0)).sum::<f64>() as f32 / begins.len() as f32;
+        // (the song's own singers have 0.8 to 0.85: a slide into a note has no one beginning)
+        out.timing = (timing / 0.85).min(1.0);
     }
     out.steady = if long > 0.0 { steady / long } else { out.pitch };
     if loud.len() >= 8 {
@@ -395,14 +421,22 @@ pub fn judge(melody: &Melody, sung: &[Sung], late: f64, now: f64) -> Judged {
         out.expression = 0.5 * (same / 0.55).clamp(0.0, 1.0) + 0.5 * ((range - 0.5) / 3.0).clamp(0.0, 1.0);
     }
     // about one technique for every eight seconds of singing is full marks, of any two kinds or more
-    let minutes = (all as f64 / 8.0).max(1.5);
+    let enough = (seconds / 8.0).max(1.5);
     let kinds = TECHNIQUES.iter().filter(|t| out.count(**t) > 0).count();
-    out.technique = ((out.marks.len() as f64 / minutes) as f32).min(1.0) * if kinds > 1 { 1.0 } else { 0.7 };
-    // nobody gets points for how a song is sung without singing its melody
-    let real = (out.pitch / 0.5).clamp(0.0, 1.0);
+    out.technique = ((out.marks.len() as f64 / enough) as f32).min(1.0) * if kinds > 1 { 1.0 } else { 0.7 };
     let rest = 10.0 * out.timing + 10.0 * out.steady + 10.0 * out.expression + 8.0 * out.technique;
-    out.total = ((62.0 * out.pitch + real * rest) * 1000.0).round() / 1000.0;
+    out.total = (total(out.pitch, out.near, rest) * 1000.0).round() / 1000.0;
     out
+}
+
+/// The points for the notes hit (`pitch`; `near`: with those nearly hit) and up to 38 for how
+/// they are sung.  As on the machines, somebody who gets seven or eight notes of ten has about 80.
+fn total(pitch: f32, near: f32, rest: f32) -> f32 {
+    let notes = (pitch + near) / 2.0;
+    // (a wrong song meets a note in ten by chance, one note held throughout two or three: below
+    // six of ten there is less and less for anything but the notes)
+    let real = ((notes - 0.25) / 0.35).clamp(0.0, 1.0);
+    62.0 * notes + real * real * (3.0 - 2.0 * real) * rest
 }
 
 #[cfg(test)]
@@ -414,7 +448,7 @@ mod tests {
     fn melody() -> Melody {
         // 24 notes of 0.6 s with short rests, in a tune
         let tune = [60, 62, 64, 65, 67, 65, 64, 62];
-        let notes: Vec<Note> = (0..24).map(|i| Note { start: 1.0 + i as f64 * 0.8, end: 1.6 + i as f64 * 0.8, semitone: tune[i % 8] }).collect();
+        let notes: Vec<Note> = (0..24).map(|i| Note { start: 1.0 + i as f64 * 0.8, end: 1.6 + i as f64 * 0.8, semitone: tune[i % 8], sure: 1.0 }).collect();
         let n = (22.0 / STEP) as usize;
         let level = (0..n).map(|f| -20.0 + 4.0 * (f as f32 * STEP as f32 * 0.9).sin()).collect();
         Melody { notes, step: STEP, onset: vec![0.0; n], active: vec![true; n], level, tuning: 0.0 }
@@ -475,6 +509,48 @@ mod tests {
         // sliding past the height of a note is not singing it
         let slide = notes(&|_, t| Some((t * 25.0) as f32 - 5.5));
         assert!(slide.iter().all(|n| *n < 0.2), "{slide:?}");
+    }
+
+    #[test]
+    fn a_near_miss_is_worth_a_part_and_no_gold() {
+        let m = melody();
+        let off = |d: f32| judge(&m, &sing(&m, 0.0, |_, _| Some(d)), 0.0, 21.0);
+        let (on, close, beside, wrong) = (off(0.3), off(1.0), off(1.5), off(2.0));
+        assert!(on.pitch > 0.99 && on.near > 0.99, "{on:?}");
+        assert!((0.8..=1.0).contains(&close.near) && (0.3..0.7).contains(&beside.near), "{} {}", close.near, beside.near);
+        assert!(close.pitch == 0.0 && close.notes.iter().all(|n| *n == Some(0.0)) && hits(&m.notes[0], 0.0, &sing(&m, 0.0, |_, _| Some(1.0)), 0.0).is_empty());
+        assert_eq!((wrong.pitch, wrong.near), (0.0, 0.0));
+        assert!(on.total > close.total + 20.0 && close.total > beside.total && beside.total > wrong.total, "{} {} {} {}", on.total, close.total, beside.total, wrong.total);
+    }
+
+    #[test]
+    fn a_note_the_guide_is_not_sure_of_counts_little() {
+        let mut m = melody();
+        // every fourth note is missed
+        let sung = sing(&m, 0.0, |n, _| (n % 4 != 1).then_some(0.0));
+        let sure = judge(&m, &sung, 0.0, 21.0);
+        assert!((0.7..0.8).contains(&sure.pitch), "{}", sure.pitch);
+        m.notes.iter_mut().skip(1).step_by(4).for_each(|n| n.sure = 0.2);
+        let doubtful = judge(&m, &sung, 0.0, 21.0);
+        assert!(doubtful.pitch > 0.95 && doubtful.total > sure.total + 5.0, "{} {}", doubtful.pitch, doubtful.total);
+        assert_eq!(doubtful.notes, sure.notes);
+    }
+
+    /// (shares of the notes as measured with recorded singers, and about what the machines give)
+    #[test]
+    fn ordinary_singing_gets_about_eighty() {
+        // seven and a half of ten notes, half of the others nearly, sung without much art
+        let usual = total(0.75, 0.87, 28.0);
+        assert!((78.0..=84.0).contains(&usual), "{usual}");
+        assert!((90.0..=96.0).contains(&total(0.9, 0.94, 34.0)));
+        assert!((58.0..=70.0).contains(&total(0.5, 0.65, 26.0)));
+        assert_eq!(total(1.0, 1.0, 38.0), 100.0);
+        // a wrong song, one note held throughout, and nothing
+        assert!(total(0.1, 0.17, 25.0) < 10.0 && total(0.17, 0.26, 25.0) < 20.0);
+        assert_eq!(total(0.0, 0.0, 0.0), 0.0);
+        // more is always worth more
+        let line: Vec<f32> = (0..=100).map(|p| total(p as f32 / 100.0, p as f32 / 100.0, 25.0)).collect();
+        assert!(line.windows(2).all(|w| w[0] < w[1]), "{line:?}");
     }
 
     #[test]
