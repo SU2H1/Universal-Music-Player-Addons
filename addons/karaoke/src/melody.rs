@@ -3,6 +3,7 @@
 //! with a new note where the same height is sung again.
 
 use crate::pitch::{seconds, Line};
+use crate::score::off;
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Note {
@@ -10,6 +11,8 @@ pub struct Note {
     pub end: f64,
     /// 69 = 440 Hz (with the song's own tuning, `Melody::tuning`)
     pub semitone: i32,
+    /// how sure it is that this is what the singer sings (0 to 1)
+    pub sure: f32,
 }
 
 impl Note {
@@ -149,7 +152,7 @@ pub fn read(line: &Line, flux: &[f32], rate: u32, allowed: impl Fn(f64) -> bool)
         while b > a && line.pitch[b - 1].is_none() {
             b -= 1;
         }
-        let note = Note { start: a as f64 * step, end: b as f64 * step, semitone };
+        let note = Note { start: a as f64 * step, end: b as f64 * step, semitone, sure: 1.0 };
         match notes.last_mut() {
             // a scrap between two notes belongs to its neighbour
             Some(l) if note.length() < SHORT && note.start - l.end < 0.03 && (l.semitone - semitone).abs() <= 2 => l.end = note.end,
@@ -160,8 +163,14 @@ pub fn read(line: &Line, flux: &[f32], rate: u32, allowed: impl Fn(f64) -> bool)
     plain(&mut notes, &onset, step);
     fold(&mut notes);
     let active = path.iter().zip(&line.pitch).map(|(s, p)| *s > 0 || p.is_some()).collect();
-    for note in &notes {
+    for note in &mut notes {
         let f = (note.start / step).round() as usize;
+        if !line.sure.is_empty() {
+            let mine = f.min(n)..((note.end / step).round() as usize).min(n);
+            // (what is heard at another height says nothing for this one)
+            let here = |f: usize| line.pitch[f].is_some_and(|p| off(p, note.semitone as f32 + tuning).abs() < 1.0);
+            note.sure = mine.clone().filter(|f| here(*f)).map(|f| line.sure[f]).sum::<f32>() / mine.len().max(1) as f32;
+        }
         if let Some(o) = onset.get_mut(f.min(n.saturating_sub(1))) {
             *o = o.max(0.6);
         }
@@ -285,7 +294,7 @@ mod tests {
             let mut at = 0.0;
             let mut notes = vec![];
             for (semitone, long) in s {
-                notes.push(Note { start: at, end: at + long, semitone: *semitone });
+                notes.push(Note { start: at, end: at + long, semitone: *semitone, sure: 1.0 });
                 at += long + 0.1;
             }
             fold(&mut notes);
@@ -301,7 +310,7 @@ mod tests {
     fn a_slide_into_a_note_is_no_note_of_its_own() {
         let step = 0.01;
         let line = |onset: &[f32], notes: &[(f64, f64, i32)]| {
-            let mut n: Vec<Note> = notes.iter().map(|n| Note { start: n.0, end: n.1, semitone: n.2 }).collect();
+            let mut n: Vec<Note> = notes.iter().map(|n| Note { start: n.0, end: n.1, semitone: n.2, sure: 1.0 }).collect();
             plain(&mut n, onset, step);
             n.iter().map(|n| ((n.start * 100.0).round() as i32, (n.end * 100.0).round() as i32, n.semitone)).collect::<Vec<_>>()
         };

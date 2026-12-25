@@ -140,7 +140,7 @@ fn sung(line: &pitch::Line, flux: &[f32], odds: &[f32], lyrics: &str, length: f6
         let sings = singer::sings(odds, more);
         let at = |f| pitch::seconds(f, separate::VOICE_RATE);
         let pitch = (0..sings.len()).map(|f| if faint(at(f)) { line.faint[f] } else { line.pitch[f] }.filter(|_| sings[f])).collect();
-        (melody::read(&pitch::Line { pitch, faint: vec![], level: line.level.clone() }, flux, separate::VOICE_RATE, allowed), sings)
+        (melody::read(&pitch::Line { pitch, faint: vec![], level: line.level.clone(), sure: line.sure.clone() }, flux, separate::VOICE_RATE, allowed), sings)
     };
     let lines_of = |(all, sings): &(Melody, Vec<bool>), listen| {
         words::lines(lyrics, dictionary(), all, &singer::heard(line, sings), length, listen)
@@ -298,7 +298,7 @@ pub struct Karaoke {
     playing: bool,
     duration: f64,
     full: bool,
-    /// the words in the search box and the songs that match them
+    /// the words in the search box, which stay after a song, and the songs that match them
     query: String,
     found: Option<Found>,
     /// the place in the song (0 to 1) the user drags the slider to
@@ -521,7 +521,6 @@ impl Karaoke {
         self.perform(false);
         (self.choosing, self.resting, self.chosen, self.waits) = (false, false, None, None);
         (self.setup, self.seeking, self.found) = (false, None, None);
-        self.query.clear();
         *lock(&self.shared.song) = (String::new(), Ready::No);
         lock(&self.shared.sung).clear();
     }
@@ -856,7 +855,6 @@ impl Karaoke {
             "current" => (self.choosing, self.follow) = (false, true),
             "choose" => {
                 (self.choosing, self.resting, self.setup) = (true, false, false);
-                self.query.clear();
                 self.ask("pause", vec![]);
             }
             "back" => {
@@ -1107,7 +1105,7 @@ mod tests {
             t if (10.0..13.0).contains(&t) => Some((60.0, 3.0)),
             _ => None,
         };
-        let line = pitch::Line { pitch: (0..n).map(|f| part(at(f)).map(|p| p.0)).collect(), faint: vec![None; n], level: vec![-20.0; n] };
+        let line = pitch::Line { pitch: (0..n).map(|f| part(at(f)).map(|p| p.0)).collect(), faint: vec![None; n], level: vec![-20.0; n], sure: vec![] };
         let odds: Vec<f32> = (0..n).map(|f| part(at(f)).map_or(0.0, |p| p.1)).collect();
         let flux = vec![0.0; n];
         for lyrics in ["", "[00:01.00]Sing it to me now\n[00:10.00]And again once more"] {
@@ -1135,6 +1133,7 @@ mod tests {
             pitch: (0..n).map(|f| clear(at(f))).collect(),
             faint: (0..n).map(|f| clear(at(f)).or(faint(at(f)))).collect(),
             level: vec![-20.0; n],
+            sure: vec![],
         };
         let odds: Vec<f32> = (0..n).map(|f| if clear(at(f)).is_some() { 3.0 } else { 0.0 }).collect();
         let (m, lines) = sung(&line, &vec![0.0; n], &odds, "[00:01.00]Sing it to me now\n[00:05.00]And again once more\n[00:07.50]", 14.0, None);
@@ -1148,7 +1147,7 @@ mod tests {
     #[test]
     fn the_button_that_skips_comes_and_goes_with_the_parts_without_lyrics() {
         let mut k = Karaoke::new(unsafe { Host::from_raw(std::ptr::null()) });
-        let melody = Melody { notes: vec![melody::Note { start: 20.0, end: 22.0, semitone: 60 }], step: 0.0116, ..Melody::default() };
+        let melody = Melody { notes: vec![melody::Note { start: 20.0, end: 22.0, semitone: 60, sure: 1.0 }], step: 0.0116, ..Melody::default() };
         let lines = vec![words::Line { start: 20.0, end: 22.0, pieces: vec![] }];
         let song = Song { mask: Mask::flat(4, 0), melody, lines, pages: vec![] };
         *lock(&k.shared.song) = ("/a.flac".into(), Ready::Yes(Arc::new(song)));
@@ -1241,7 +1240,7 @@ mod tests {
         let host = player(&asked);
         let mut k = Karaoke::new(unsafe { Host::from_raw(&host) });
         let song = |first: f64| {
-            let melody = Melody { notes: vec![melody::Note { start: first, end: first + 1.0, semitone: 60 }], ..Melody::default() };
+            let melody = Melody { notes: vec![melody::Note { start: first, end: first + 1.0, semitone: 60, sure: 1.0 }], ..Melody::default() };
             Song { mask: Mask::flat(4, 0), melody, lines: vec![], pages: vec![] }
         };
         (k.open, k.on) = (true, true);
@@ -1277,8 +1276,10 @@ mod tests {
         assert!(k.waits.is_none());
         // another song is chosen meanwhile, or not
         press(&mut k, "again");
+        // (what was typed to find this one is still there)
+        k.query = "aimer".into();
         press(&mut k, "choose");
-        assert!(k.choosing);
+        assert!(k.choosing && k.query == "aimer");
         k.waits = Some(Instant::now());
         assert_eq!(press(&mut k, "back"), [""; 0]);
         assert!(k.waits.is_some_and(|w| w > Instant::now()));
@@ -1288,7 +1289,7 @@ mod tests {
     #[test]
     fn singing_again_after_the_end_begins_the_song() {
         let mut k = Karaoke::new(unsafe { Host::from_raw(std::ptr::null()) });
-        let melody = Melody { notes: vec![melody::Note { start: 5.0, end: 6.0, semitone: 60 }], ..Melody::default() };
+        let melody = Melody { notes: vec![melody::Note { start: 5.0, end: 6.0, semitone: 60, sure: 1.0 }], ..Melody::default() };
         let song = Song { mask: Mask::flat(4, 0), melody, lines: vec![], pages: vec![] };
         *lock(&k.shared.song) = ("/a.flac".into(), Ready::Yes(Arc::new(song)));
         (k.open, k.on, k.begun) = (true, true, true);

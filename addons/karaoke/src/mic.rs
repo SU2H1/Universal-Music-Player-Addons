@@ -360,7 +360,7 @@ fn open(name: &str, to: Pieces, broke: &Arc<AtomicBool>) -> Result<cpal::Stream,
 }
 
 /// Listens until told to stop or the microphone is gone; what went wrong.
-fn run(name: &str, stop: &AtomicBool, trouble: &Mutex<Trouble>, echo: &Echo, heard: &mut dyn FnMut(Instant, Heard)) -> Trouble {
+fn run(name: &str, stop: &AtomicBool, trouble: &Mutex<Trouble>, echo: &Echo, heard: &mut (dyn FnMut(Instant, Heard) + Send)) -> Trouble {
     let (to, from): (Pieces, Receiver<_>) = std::sync::mpsc::channel();
     let broke = Arc::new(AtomicBool::new(false));
     let stream = match open(name, to, &broke) {
@@ -370,20 +370,30 @@ fn run(name: &str, stop: &AtomicBool, trouble: &Mutex<Trouble>, echo: &Echo, hea
     if let Ok(mut t) = trouble.lock() {
         *t = Trouble::None;
     }
-    let mut live = Live::new(RATE);
-    while !stop.load(Ordering::Relaxed) && !broke.load(Ordering::Relaxed) {
-        match from.recv_timeout(Duration::from_millis(100)) {
-            Ok((when, x)) => {
-                echo.put(&x);
+    std::thread::scope(|s| {
+        // (hearing takes some milliseconds at a time, and the voice on its way to the speakers
+        // must not wait for it)
+        let (on, pieces): (Pieces, Receiver<_>) = std::sync::mpsc::channel();
+        s.spawn(move || {
+            let mut live = Live::new(RATE, crate::heights());
+            for (when, x) in pieces {
                 for h in live.hear(&x) {
                     let ago = Duration::from_secs_f64(h.ago as f64 / RATE as f64);
                     heard(when.checked_sub(ago).unwrap_or(when), h);
                 }
             }
-            Err(RecvTimeoutError::Timeout) => {}
-            Err(RecvTimeoutError::Disconnected) => break,
+        });
+        while !stop.load(Ordering::Relaxed) && !broke.load(Ordering::Relaxed) {
+            match from.recv_timeout(Duration::from_millis(100)) {
+                Ok((when, x)) => {
+                    echo.put(&x);
+                    let _ = on.send((when, x));
+                }
+                Err(RecvTimeoutError::Timeout) => {}
+                Err(RecvTimeoutError::Disconnected) => break,
+            }
         }
-    }
+    });
     drop(stream);
     if stop.load(Ordering::Relaxed) {
         Trouble::None
@@ -405,7 +415,7 @@ mod tests {
             let mut out = vec![];
             x.iter().for_each(|v| r.put(*v, &mut out));
             assert!((out.len() as i64 - RATE as i64).abs() < 3, "{rate}: {}", out.len());
-            let heard = Live::new(RATE).hear(&out);
+            let heard = Live::new(RATE, crate::heights()).hear(&out);
             let right = heard.iter().filter(|h| h.pitch.is_some_and(|p| (p - 60.0).abs() < 0.15)).count();
             assert!(right as f32 > heard.len() as f32 * 0.9, "{rate}: {right} of {}", heard.len());
         }

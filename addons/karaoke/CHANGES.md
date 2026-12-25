@@ -1,5 +1,22 @@
 # Karaoke
 
+## 1.6.0
+
+**Your voice is heard better.** This was the main reason why the judging felt strict. The add-on found the height of your voice with a method that needs a clear voice in a quiet room; where a voice was breathy, the room noisy or the music in the microphone, it heard nothing for a part of the time, and the bars stayed dark although you sang them right. The microphone now goes through the same small network that reads the melody of the song (SwiftF0). The original singers of 28 songs, singing their own song, now get 87 % of their notes, before it was 69 %. With noise in the room it is 88 % (before 63 %), and with the music from the speakers in the microphone 84 % (before 54 %). A part of a processor core (about a tenth) works for this while you sing. The sound still stays on this computer.
+
+**The score is closer to that of a karaoke machine.** The makers of the machines do not publish how they count, so this follows what is known about them: most people get about 80.
+
+- A near miss earns a part of the points. Up to about 0.85 of a semitone beside a note all of it counts, as before; from there it is less and less, up to 1.85 semitones. A bar still turns gold only where you sing it.
+- Where it is not certain which note the singer of the song sings, for example behind a choir or a guitar, the note counts less in your score.
+- The points for timing, steadiness, expression and technique are lost only when less than about six of ten notes are met, so a wrong song still gets less than 10 points on average, and one note held throughout about 10 to 30.
+- Timing is full marks when it is as good as that of the song's own singer.
+
+The original singers of the 28 songs now get 88 points on average (before 73), the same voices a little out of tune 86 (before 71), and clearly out of tune 78 (before 63).
+
+**The search for a song keeps what you typed.** After a song, or when you come back to Karaoke, the words are still in the search box and the same songs in the list. They were gone each time.
+
+It needs Universal Music Player 2.50.0 or later.
+
 ## 1.5.1
 
 **The judging is gentler.** A note now counts when your voice is within about 0.85 of a semitone of it, before 0.6, and seven tenths of a note are enough for all of its points, before nine tenths. When you begin a note may differ a little more, too. The bars are a little thicker, so your line still touches a bar exactly where it counts, and a bar still turns gold only where you sing it. A trained singer who recorded five songs a second time now gets 88 % of the notes and a score of 89; before, it was 77 % and 81. Singing on one note throughout still scores about 16, and the wrong song about 12.

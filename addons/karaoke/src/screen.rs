@@ -500,7 +500,7 @@ mod tests {
     #[test]
     fn parts_without_lyrics_can_be_skipped() {
         let l = [line(20.0, 23.0), line(24.0, 27.0), line(33.0, 36.0), line(60.0, 63.0)];
-        let n = [Note { start: 20.0, end: 63.0, semitone: 60 }];
+        let n = [Note { start: 20.0, end: 63.0, semitone: 60, sure: 1.0 }];
         let at = |now| skip(&l, &n, now, 90.0);
         // the beginning, until the first line is near
         assert_eq!([at(-0.1), at(12.9), at(13.1), at(17.0)], [Some(Skip::To(16.0)), Some(Skip::To(16.0)), None, None]);
@@ -514,7 +514,7 @@ mod tests {
         assert_eq!([at(64.0), at(65.0), at(88.0)], [None, Some(Skip::End), None]);
         assert_eq!(skip(&l, &[], 65.0, 90.0), None);
         // without lyrics the notes say where the singer rests
-        let n = [Note { start: 5.0, end: 6.0, semitone: 60 }, Note { start: 30.0, end: 31.0, semitone: 60 }];
+        let n = [Note { start: 5.0, end: 6.0, semitone: 60, sure: 1.0 }, Note { start: 30.0, end: 31.0, semitone: 60, sure: 1.0 }];
         assert_eq!([5.5, 6.5, 32.0].map(|t| skip(&[], &n, t, 60.0)), [None, Some(Skip::To(26.0)), Some(Skip::End)]);
         assert_eq!(skip(&[], &[], 6.0, 60.0), None);
     }
@@ -522,7 +522,7 @@ mod tests {
     #[test]
     fn pages_hold_whole_lines() {
         // a note every half second from 10 to 22 with a line at each multiple of three seconds
-        let notes: Vec<Note> = (0..24).map(|i| Note { start: 10.0 + i as f64 * 0.5, end: 10.4 + i as f64 * 0.5, semitone: 60 }).collect();
+        let notes: Vec<Note> = (0..24).map(|i| Note { start: 10.0 + i as f64 * 0.5, end: 10.4 + i as f64 * 0.5, semitone: 60, sure: 1.0 }).collect();
         let m = Melody { notes, step: 0.0116, ..Default::default() };
         let l: Vec<Line> = (0..4).map(|i| line(10.0 + i as f64 * 3.0, 12.9 + i as f64 * 3.0)).collect();
         let p = pages(&m, &l);
