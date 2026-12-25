@@ -35,6 +35,38 @@
       }
     },
     {
+      "id": "ump.idle-screen",
+      "name": "Idle screen",
+      "version": "1.0.0",
+      "author": "Universal Music Player",
+      "description": "When a song plays and nobody uses the player, a fireplace fills its window, or your own picture or video, with a clock, a timer, the song and its lyrics. Open its screen to set it up.",
+      "homepage": "https://github.com/SU2H1/Universal-Music-Player-Addons",
+      "api": 1,
+      "player": "2.52.0",
+      "files": {
+        "windows-x64": {
+          "url": "https://github.com/SU2H1/Universal-Music-Player-Addons/releases/download/idle-v1.0.0/idle-1.0.0-windows-x64.dll",
+          "sha256": "1fe85641fe9e87f336eacc0c4f714fbb0bb0b5735ffb5bbb04ff20bde1c55b5a",
+          "size": 15332864
+        },
+        "macos-arm64": {
+          "url": "https://github.com/SU2H1/Universal-Music-Player-Addons/releases/download/idle-v1.0.0/idle-1.0.0-macos-arm64.dylib",
+          "sha256": "b2ac6f12918a79dcbb07fee4c71d8d9d27ab8159350063542d8a52841a6c6f12",
+          "size": 15478464
+        },
+        "linux-x64": {
+          "url": "https://github.com/SU2H1/Universal-Music-Player-Addons/releases/download/idle-v1.0.0/idle-1.0.0-linux-x64.so",
+          "sha256": "39230f71e510506b6d20d344c1042a4a67b785e4969300046df3d08fc0713912",
+          "size": 15422752
+        },
+        "linux-arm64": {
+          "url": "https://github.com/SU2H1/Universal-Music-Player-Addons/releases/download/idle-v1.0.0/idle-1.0.0-linux-arm64.so",
+          "sha256": "7570b36e1a5b97867a12a9db5559772db72e870710f7128b64032dcefb36d81d",
+          "size": 15406360
+        }
+      }
+    },
+    {
       "id": "ump.karaoke",
       "name": "Karaoke",
       "version": "1.6.2",
