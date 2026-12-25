@@ -10,7 +10,7 @@ use std::sync::Mutex;
 use matrixmultiply::sgemm;
 use realfft::RealFftPlanner;
 
-use crate::words::Said;
+use crate::words::{Asked, Said};
 
 /// The network hears mono sound at this rate.
 pub const RATE: usize = 16_000;
@@ -54,6 +54,13 @@ const EARLY: f64 = 0.5;
 /// sooner than this after the last word of the line before.
 const WORD: f64 = 0.7;
 const BETWEEN: f64 = 0.2;
+/// Words heard sooner than this before the file's time are looked for at that time too, and
+/// belong there when they are heard this much as clearly.
+const NEAR: f64 = 0.25;
+const CLEAR: f32 = 0.8;
+/// For a comma the network looks at the pause after a word, or at any other pause: that tells
+/// where the words are, but counts for so much less than they do.
+const COMMA: f32 = 0.5;
 
 /// Weights in one byte each: `rows` (one for each number that comes out) by `columns`.
 struct Grid {
@@ -389,6 +396,60 @@ fn parts(text: &str) -> Vec<&str> {
 struct Read {
     words: Vec<usize>,
     at: Vec<Option<usize>>,
+    /// Whether it is sung (a comma is not).
+    sung: Vec<bool>,
+}
+
+/// A word where one reading of its line has it.
+#[derive(Clone, Debug)]
+struct Heard {
+    /// How many characters of the line come before it.
+    at: usize,
+    /// The moment it begins at.
+    start: usize,
+    /// (not the blank that the network reads before a Japanese line)
+    sung: bool,
+    /// How clearly the network looks at it there.
+    clear: f32,
+    /// It begins at the very beginning of where the line was looked for, so it is not there, or
+    /// it began before.
+    crowded: bool,
+}
+
+/// A line as the network reads it from the moment `a` to `b`, by where it looks: a row of
+/// `MOMENTS` for the word before the line and for each of its own.  How clear its words are is
+/// asked `until` a moment.
+fn reading(looks: &[f32], line: &Read, a: usize, b: usize, until: usize) -> Vec<Heard> {
+    let n = line.words.len();
+    if b < a + n + 1 {
+        return vec![];
+    }
+    let row = |(w, row): (usize, &[f32])| -> Vec<f32> {
+        let by = if w == 0 || line.sung[w - 1] { 1.0 } else { COMMA };
+        row[a..b].iter().map(|v| v * by).collect()
+    };
+    let begins = follow(&looks.chunks_exact(MOMENTS).take(n + 1).enumerate().flat_map(row).collect::<Vec<f32>>(), b - a);
+    let word = |(at, w): (&Option<usize>, usize)| {
+        // (words crowded at the very end are not there)
+        (begins[w] + n + 1 < b - a + w).then_some(())?;
+        let start = a + begins[w];
+        let to = begins.get(w + 1).map_or(b, |t| a + t).min(until);
+        let clear = looks[w * MOMENTS..][..to].iter().skip(start).fold(f32::MIN, |m, v| m.max(*v));
+        Some(Heard { at: (*at)?, start, sung: line.sung[w - 1], clear, crowded: begins[w] <= w })
+    };
+    line.at.iter().zip(1..).filter_map(word).collect()
+}
+
+/// Whether a line belongs at the file's time, although words of it are heard before: `early` has
+/// them (heard until that time), and `later` is the line as it is read from that time on.  They
+/// do when each is heard there about as clearly, as a sound of its own: what was heard before was
+/// something else then (the end of the line before, a choir).
+fn is_later(early: &[Heard], later: &[Heard]) -> bool {
+    let mut words = early.iter().filter(|e| e.sung).peekable();
+    words.peek().is_some() && words.all(|e| {
+        let there = later.iter().find(|l| l.sung && l.at == e.at);
+        there.is_some_and(|l| l.clear >= CLEAR * e.clear && (!l.crowded || e.clear < CLEAR * l.clear))
+    })
 }
 
 /// The number of a language the network knows, by how the lyrics are written.
@@ -441,9 +502,12 @@ impl Speech {
     fn line(&self, text: &str) -> Read {
         // (a word in the middle of a text has its space before it)
         let whole = if text.trim().is_empty() { String::new() } else { format!(" {text}") };
-        let (mut words, mut at, mut before) = (vec![], vec![], 0);
+        let (mut words, mut at, mut sung, mut before) = (vec![], vec![], vec![], 0);
         for p in parts(&whole) {
-            for (n, i) in self.split(p) {
+            let cut = self.split(p);
+            for (k, &(n, i)) in cut.iter().enumerate() {
+                let to = cut.get(k + 1).map_or(p.len(), |c| c.1);
+                sung.push(p.get(i..to).is_none_or(|t| t.chars().any(char::is_alphanumeric)));
                 let i = before + i;
                 words.push(n);
                 at.push(whole.split_at_checked(i).map(|(before, word)| {
@@ -453,7 +517,7 @@ impl Speech {
             }
             before += p.len();
         }
-        Read { words, at }
+        Read { words, at, sung }
     }
 
     /// What the network makes of a stretch of sound: `DEEP` numbers for each moment.
@@ -518,21 +582,20 @@ impl Speech {
         out
     }
 
-    /// When the words of some lines are sung (each line: from when to when it is sung, and its
-    /// text), for each line in their order; `voice` is the singer alone at `RATE`.  Lines are
-    /// empty where it is not known.
-    pub fn words(&self, voice: &[f32], lines: &[(f64, f64, String)], stop: &AtomicBool, progress: &(dyn Fn(f32) + Sync)) -> Vec<Said> {
+    /// When the words of some lines are sung, for each line in their order; `voice` is the singer
+    /// alone at `RATE`.  Lines are empty where it is not known.
+    pub fn words(&self, voice: &[f32], lines: &[Asked], stop: &AtomicBool, progress: &(dyn Fn(f32) + Sync)) -> Vec<Said> {
         let top = voice.iter().fold(1e-6f32, |a, v| a.max(v.abs()));
-        let all: String = lines.iter().map(|l| l.2.as_str()).collect();
+        let all: String = lines.iter().map(|l| l.text.as_str()).collect();
         let before = [START, language(&all), TRANSCRIBE, NO_TIMES];
-        let read: Vec<Read> = lines.iter().map(|l| self.line(&l.2)).collect();
+        let read: Vec<Read> = lines.iter().map(|l| self.line(&l.text)).collect();
         // the lines it hears together
         let mut groups: Vec<std::ops::Range<usize>> = vec![];
         let mut words = 0;
         for (i, l) in lines.iter().enumerate() {
             words += read[i].words.len();
             match groups.last_mut() {
-                Some(g) if l.1 - lines[g.start].0 < STRETCH && words + before.len() < WORDS => g.end = i + 1,
+                Some(g) if l.to - lines[g.start].from < STRETCH && words + before.len() < WORDS => g.end = i + 1,
                 _ => {
                     groups.push(i..i + 1);
                     words = read[i].words.len();
@@ -540,8 +603,8 @@ impl Speech {
             }
         }
         let hear = |g: &std::ops::Range<usize>| -> Option<Vec<Said>> {
-            let from = (lines[g.start].0 - AROUND).max(0.0);
-            let to = (lines[g.end - 1].1 + AROUND).min(from + MOMENTS as f64 / PER_S);
+            let from = (lines[g.start].from - AROUND).max(0.0);
+            let to = (lines[g.end - 1].to + AROUND).min(from + MOMENTS as f64 / PER_S);
             let place = |t: f64| ((t * RATE as f64) as usize).min(voice.len());
             let x: Vec<f32> = voice[place(from)..place(to).max(place(from))].iter().map(|v| v / top).collect();
             let mut words = before.to_vec();
@@ -561,29 +624,29 @@ impl Speech {
                     out.push(vec![]);
                     continue;
                 }
-                let within = |a: usize, b: usize| -> Said {
-                    if b < a + n + 1 {
-                        return vec![];
-                    }
-                    let x: Vec<f32> = rows.clone().flat_map(|w| &looks[w * MOMENTS..][a..b]).copied().collect();
-                    let begins = follow(&x, b - a).into_iter().enumerate().skip(1);
-                    // (words crowded at the very beginning of where they were looked for were not
-                    // found there)
-                    r.at.iter().zip(begins).filter(|(_, (w, t))| t > w).filter_map(|(at, (_, t))| Some(((*at)?, from + (a + t) as f64 / PER_S))).collect()
-                };
-                let b = moment(l.1);
-                let mut said = within(moment(l.0 - EARLY), b);
+                let b = moment(l.to);
+                let within = |a: usize, until: usize| reading(&looks[rows.start * MOMENTS..], r, a, b, until);
+                // (words crowded at the beginning were not found)
+                let found = |a: usize, until: usize| -> Vec<Heard> { within(a, until).into_iter().filter(|w| !w.crowded).collect() };
+                let second = |w: &Heard| from + w.start as f64 / PER_S;
+                let (near, file) = (moment(l.file - NEAR), moment(l.file));
+                let mut said = found(moment(l.from - EARLY), file);
                 // a line whose first words are not there is late in the file: they are looked for a
                 // little before the first one that is, but not in the line before
-                let missing = said.first().map_or(0, |s| r.at.iter().flatten().filter(|at| **at < s.0).count());
+                let missing = said.first().map_or(0, |s| r.at.iter().flatten().filter(|at| **at < s.at).count());
                 if missing > 0 {
-                    let least = out.last().and_then(|o| o.last()).map_or(0.0, |s| s.1 + BETWEEN);
-                    let earlier = within(moment(least.max(said[0].1 - WORD * missing as f64)), b);
+                    let least = out.last().and_then(|o: &Said| o.last()).map_or(0.0, |s| s.1 + BETWEEN);
+                    let earlier = found(moment(least.max(second(&said[0]) - WORD * missing as f64)), file);
                     if earlier.len() > said.len() {
                         said = earlier;
                     }
                 }
-                out.push(said);
+                let early = said.partition_point(|w| w.start < near);
+                let later = if early > 0 { within(near, b) } else { vec![] };
+                if is_later(&said[..early], &later) {
+                    said = later;
+                }
+                out.push(said.iter().map(|w| (w.at, second(w))).collect());
             }
             Some(out)
         };
@@ -682,6 +745,48 @@ mod tests {
         assert!(x.iter().zip(&right).all(|(a, b)| (a - b).abs() < 1e-6));
     }
 
+    /// Where the network would look: each row bright from one moment to another, or nowhere.
+    fn looks(rows: &[(usize, usize)]) -> Vec<f32> {
+        rows.iter().flat_map(|r| (0..MOMENTS).map(|t| if (r.0..r.1).contains(&t) { 9.0 } else { -0.3 })).collect()
+    }
+
+    fn a_line(sung: &[bool]) -> Read {
+        Read { words: vec![0; sung.len()], at: (0..sung.len()).map(Some).collect(), sung: sung.to_vec() }
+    }
+
+    #[test]
+    fn words_that_are_not_there_are_not_heard() {
+        let starts = |rows: &[(usize, usize)], sung: &[bool]| -> Vec<(usize, usize)> { reading(&looks(rows), &a_line(sung), 10, 200, 200).iter().map(|w| (w.at, w.start)).collect() };
+        assert_eq!(starts(&[(0, 20), (40, 50), (90, 95)], &[true; 2]), [(0, 40), (1, 90)]);
+        // the last one is sung after what is listened to
+        assert_eq!(starts(&[(0, 20), (40, 50), (90, 95), (300, 310)], &[true; 3]), [(0, 40), (1, 90)]);
+        // for a comma the network looks at the pause behind the line too, which must not take
+        // the last word there
+        let mut looks = looks(&[(0, 20), (40, 50), (50, 60), (90, 100)]);
+        looks[2 * MOMENTS..][100..112].fill(9.0);
+        let said = reading(&looks, &a_line(&[true, false, true]), 10, 200, 200);
+        assert_eq!(said.iter().filter(|w| w.sung).map(|w| (w.at, w.start)).collect::<Vec<_>>(), [(0, 40), (2, 90)]);
+    }
+
+    #[test]
+    fn a_line_begins_before_its_time_only_where_it_is_heard_better() {
+        let word = |at, start, clear| Heard { at, start, sung: true, clear, crowded: false };
+        // "To you... yes": sung at 0.6, 1.4 seconds before the file's time; nobody sings it there
+        let early = [word(0, 30, 9.46), word(3, 42, 9.53)];
+        assert!(!is_later(&early, &[word(10, 157, 4.46)]));
+        assert!(!is_later(&early, &[Heard { crowded: true, ..word(0, 101, -0.5) }, word(3, 102, 4.32), word(10, 157, 4.46)]));
+        // a choir sings before the line, which is as clear at its own time
+        assert!(is_later(&[word(0, 100, 9.1), word(5, 120, 9.3)], &[word(0, 190, 9.4), word(5, 205, 9.2)]));
+        // a word that began before the file's time and goes on after it began there ...
+        let on = [Heard { crowded: true, ..word(0, 100, 9.5) }];
+        assert!(!is_later(&[word(0, 80, 9.4)], &on));
+        // ... unless nothing of it was heard before
+        assert!(is_later(&[word(0, 62, 2.1)], &on));
+        // the blank before a Japanese line says nothing here
+        let blank = Heard { sung: false, ..word(0, 60, 9.0) };
+        assert!(!is_later(std::slice::from_ref(&blank), &[blank.clone(), word(0, 110, 9.0)]));
+    }
+
     #[test]
     fn rows_follow_the_brightest_way() {
         // three words over eight moments, the second one long
@@ -718,12 +823,14 @@ mod tests {
         assert_eq!(read.at.first(), Some(&Some(0)));
         assert_eq!(read.at[1..3], [Some(6), Some(11)]);
         assert_eq!(read.at.last(), Some(&Some(14)));
+        assert_eq!(read.sung[..3], [true, true, false]);
+        assert_eq!(read.sung.last(), Some(&true));
         assert!(speech.pieces.len() == TEXT);
         // stopped, it says nothing; a line without letters gets no words
-        let lines = [(0.0, 3.0, "Hello there".to_string()), (4.0, 6.0, String::new())];
+        let line = |from, to, text: &str| Asked { from, file: from, to, text: text.to_string() };
+        let lines = [line(0.0, 3.0, "Hello there"), line(4.0, 6.0, "")];
         assert_eq!(speech.words(&x, &lines, &AtomicBool::new(true), &|_| {}), [vec![], vec![]]);
-        let said = speech.words(&x, &lines, &AtomicBool::new(false), &|_| {});
-        assert_eq!(said[0].iter().map(|s| s.0).collect::<Vec<_>>(), [0, 6]);
-        assert!(said[0][0].1 <= said[0][1].1 && said[0][1].1 < 3.0 && said[1].is_empty(), "{said:?}");
+        // (nobody says "Hello there" in this sound)
+        assert_eq!(speech.words(&x, &lines, &AtomicBool::new(false), &|_| {}), [vec![], vec![]]);
     }
 }

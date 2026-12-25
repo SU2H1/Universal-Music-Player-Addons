@@ -1,5 +1,17 @@
 # Karaoke
 
+## 1.6.2
+
+**Lines that began late begin with the singer again.** 1.6.1 could leave out the first words of a line, and their bars, when they were sung well before the time in the lyrics file and the singer rested after them, as in "To you... yes, my love to you" at the beginning of a song. The words of such a line are now looked for at both places, and the line begins where they are really heard.
+
+**Japanese lines no longer begin too early.** Where the last word before was held, the next line could begin with it, a second or more before its own first word. This was so in the versions before 1.6.1 too.
+
+**The last words of a line stay where they are sung.** A comma could draw them into a later pause, and words that are sung after the stretch that was listened to were put at its end.
+
+In 28 songs with measured word times, 93 % of the lines now begin within 0.2 seconds of the singer (1.6.1: 91 %), and 81 % when the lyrics file itself is up to 0.8 seconds late (1.6.1: 79 %). The score is counted as before.
+
+It needs Universal Music Player 2.50.0 or later.
+
 ## 1.6.1
 
 **The words are right after a part without lyrics.** After **Skip instrumental** the lyrics could run beside the singer for a line or two. The skip itself was exact; the lyrics file had those lines up to about 0.8 of a second late, so their first word was looked for after it had been sung. The add-on now sees that the first words of a line are missing there and looks for them a little earlier, but never in the line before. A word that is only heard before the line's time, although there is room for it after that, no longer pulls the line forward, and a line after a silence begins when the voice does. Your lyrics file is not changed.
