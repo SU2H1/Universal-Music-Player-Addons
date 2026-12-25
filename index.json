@@ -37,7 +37,7 @@
     {
       "id": "ump.karaoke",
       "name": "Karaoke",
-      "version": "1.6.0",
+      "version": "1.6.1",
       "author": "Universal Music Player",
       "description": "Turns any song into karaoke: takes out the vocals, shows the synced lyrics with readings, and scores your singing by pitch, timing and technique. The microphone's sound stays on this computer.",
       "homepage": "https://github.com/SU2H1/Universal-Music-Player-Addons",
@@ -45,23 +45,23 @@
       "player": "2.50.0",
       "files": {
         "windows-x64": {
-          "url": "https://github.com/SU2H1/Universal-Music-Player-Addons/releases/download/karaoke-v1.6.0/karaoke-1.6.0-windows-x64.dll",
-          "sha256": "4c77c0bc8725e2d2ebd33a4f719a0a870438381cd66095b805f3183fdd97b03b",
-          "size": 105691136
+          "url": "https://github.com/SU2H1/Universal-Music-Player-Addons/releases/download/karaoke-v1.6.1/karaoke-1.6.1-windows-x64.dll",
+          "sha256": "ab5f1bb7a2dbb0bfa6c02b0979a8eed44ecafd3d52dfaabb4afe2d5898afdfe1",
+          "size": 105713664
         },
         "macos-arm64": {
-          "url": "https://github.com/SU2H1/Universal-Music-Player-Addons/releases/download/karaoke-v1.6.0/karaoke-1.6.0-macos-arm64.dylib",
-          "sha256": "ddf6a289ae1ac8daaaff67eadc6263463e1ac20927fd0042c2934f5f200dc3d0",
-          "size": 105393280
+          "url": "https://github.com/SU2H1/Universal-Music-Player-Addons/releases/download/karaoke-v1.6.1/karaoke-1.6.1-macos-arm64.dylib",
+          "sha256": "45a979f9f322608df7eda0443da18df988cc7e5871aac88c2dc8f57b1d34f4cf",
+          "size": 105409792
         },
         "linux-x64": {
-          "url": "https://github.com/SU2H1/Universal-Music-Player-Addons/releases/download/karaoke-v1.6.0/karaoke-1.6.0-linux-x64.so",
-          "sha256": "537b7f66effe8a8eb49e36b35da9822863e53e23616d444b3b51b72f13d1585e",
-          "size": 105377920
+          "url": "https://github.com/SU2H1/Universal-Music-Player-Addons/releases/download/karaoke-v1.6.1/karaoke-1.6.1-linux-x64.so",
+          "sha256": "abd566d1bafe1e04e54b51a5ba6477dd601854152e9476890d4fbcc621abd540",
+          "size": 105396240
         },
         "linux-arm64": {
-          "url": "https://github.com/SU2H1/Universal-Music-Player-Addons/releases/download/karaoke-v1.6.0/karaoke-1.6.0-linux-arm64.so",
-          "sha256": "9c1aed7a0f24962ed510523b8ac21b6bdcbef70001dae40acf71cecce9abf0cd",
+          "url": "https://github.com/SU2H1/Universal-Music-Player-Addons/releases/download/karaoke-v1.6.1/karaoke-1.6.1-linux-arm64.so",
+          "sha256": "22f45cbb4ee3ac44ebbcbcee6ba0e99a4d48fe7a8117770126bab7b4255a18e7",
           "size": 104601976
         }
       }
