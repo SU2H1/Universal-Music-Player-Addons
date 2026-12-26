@@ -110,6 +110,15 @@ pub fn middle(w: f64, h: f64) -> (f64, f64) {
     (TOP * u, h - (TOP + BOTTOM) * u)
 }
 
+/// The height of the switch over the bar at the bottom, with the gap below it.
+const OVER: f64 = 36.0;
+const OVER_GAP: f64 = 8.0;
+
+/// How much of the lower edge of `middle()` it takes while it is there.
+pub fn over_the_bar((w, h): (f64, f64), there: bool) -> f64 {
+    if there { (OVER + 2.0 * OVER_GAP) * unit(w, h) } else { 0.0 }
+}
+
 /// A minute and seconds.
 fn clock(second: f64) -> String {
     let t = second.max(0.0).round() as u64;
@@ -223,7 +232,7 @@ impl Paint {
         ]));
     }
 
-    fn cover(&mut self, (x, y, w): (f64, f64, f64), round: f64, song: &str) {
+    pub fn cover(&mut self, (x, y, w): (f64, f64, f64), round: f64, song: &str) {
         self.shapes.push(obj(vec![("kind", s("cover")), ("x", num(x)), ("y", num(y)), ("w", num(w)), ("h", num(w)), ("round", num(round)), ("song", s(song))]));
     }
 
@@ -302,11 +311,15 @@ impl Paint {
     }
 
     /// The bar at the top: `left` is a button's key and name (None: the name of the add-on),
-    /// then the song, and on the right full screen and the way back to the player.
-    pub fn top(&mut self, choose: bool, song: Option<(&str, &str)>, full: bool) {
+    /// then the song, and on the right full screen and the way back to the player. `bright`: a
+    /// picture or a video lies behind it, which can be as bright as the letters.
+    pub fn top(&mut self, choose: bool, song: Option<(&str, &str)>, full: bool, bright: bool) {
         let u = self.whole();
         let w = self.full.0;
         let (y, tall) = (10.0 * u, 40.0 * u);
+        if bright {
+            self.fade((0.0, 0.0, w, 88.0 * u), "#0b1020d0", "#0b102000");
+        }
         if choose {
             self.pill("choose", (28.0 * u, y, 190.0 * u, tall), Icon::List, T::Another, false);
         } else {
@@ -335,19 +348,23 @@ impl Paint {
         let x = w - 28.0 * u - long;
         self.rect((x, y, long, tall), tall / 2.0, "#ffffff24");
         self.sign(Icon::Search, (x + 20.0 * u, y + 16.0 * u, 18.0 * u, 18.0 * u), SOFT);
+        let (left, room) = (x + 50.0 * u, long - 70.0 * u);
         self.shapes.push(obj(vec![
             ("kind", s("field")),
             ("key", s("query")),
-            ("x", num(x + 50.0 * u)),
+            ("x", num(left)),
             ("y", num(y)),
-            ("w", num(long - 70.0 * u)),
+            ("w", num(room)),
             ("h", num(tall)),
             ("size", num(18.0 * u)),
             ("value", s(query)),
-            ("hint", s(self.t(T::Search))),
             ("fill", s(WHITE)),
             ("focus", true.into()),
         ]));
+        // (the player has a `hint` for it, but in its theme's own colour, which is dark in a light one)
+        if query.is_empty() {
+            self.text_in(left, y + tall / 2.0, room, 18.0 * u, "left", SOFT, self.t(T::Search));
+        }
         if let Some(found) = found {
             if found.total == 0 {
                 self.text(w / 2.0, h * 0.5, 20.0 * u, "center", SOFT, self.t(if query.trim().is_empty() { T::NoSongs } else { T::NoMatch }));
@@ -466,8 +483,8 @@ impl Paint {
         self.switch((x + 148.0 * u, half), u, on);
         // (over the key, and only while there is a voice in another key)
         if b.key != 0 && b.vocals > 0.0 {
-            let (wide, tall) = (244.0 * u, 36.0 * u);
-            let (x, y) = (mid + 254.0 * u, top - tall - 8.0 * u);
+            let (wide, tall) = (244.0 * u, OVER * u);
+            let (x, y) = (mid + 254.0 * u, top - tall - OVER_GAP * u);
             self.button("natural", (x, y, wide, tall), tall / 2.0, Some(if b.natural { "#1c4a80f0" } else { "#1b2136f0" }), self.t(T::NaturalHelp));
             self.text_in(x + 16.0 * u, y + tall / 2.0, wide - 74.0 * u, 15.0 * u, "left", WHITE, self.t(T::Natural));
             self.switch((x + wide - 50.0 * u, y + tall / 2.0), u, b.natural);
@@ -703,7 +720,7 @@ mod tests {
                 let sung = [Score { points: 92.431, ..Score::default() }, Score { points: 100.0, until: Some(80.0), key: -6, ..Score::default() }];
                 let of = |e: &Entry| sung.iter().filter(|_| e.title != "Song 3").collect::<Vec<_>>();
                 p.choice(&Grid::new(w, h, true), "", Some(&songs(4)), Some((&song, "back", T::GoOn)), &of);
-                p.top(true, Some(("A", "B")), true);
+                p.top(true, Some(("A", "B")), true, true);
                 p.steering(&Steering { playing: true, at: 3.0, duration: 200.0, seeking: None, key: -2, keys: 6, vocals: 100.0, natural: true });
                 p.skipping();
                 p.after(true, true);
@@ -735,6 +752,19 @@ mod tests {
     /// The texts of a picture, those of its lists too.
     fn texts(shapes: &[Value]) -> Vec<String> {
         shapes.iter().flat_map(|v| if v.str_of("kind") == "scroll" { texts(v.get("shapes").unwrap().as_array()) } else { vec![v.str_of("text").to_string()] }).filter(|t| !t.is_empty()).collect()
+    }
+
+    #[test]
+    fn the_search_box_says_what_it_is_for_until_something_is_typed() {
+        let told = |query: &str| {
+            let mut p = Paint::new(1280.0, 800.0, false);
+            p.choice(&Grid::new(1280.0, 800.0, false), query, None, None, &|_| vec![]);
+            // (not as the player's own hint, which can be dark on dark)
+            assert!(p.shapes.iter().all(|v| v.get("hint").is_none()));
+            texts(&p.shapes)
+        };
+        assert_eq!(told(""), [text(false, T::Choose), text(false, T::Search)]);
+        assert_eq!(told("sea"), [text(false, T::Choose)]);
     }
 
     #[test]
