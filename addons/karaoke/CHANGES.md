@@ -1,5 +1,23 @@
 # Karaoke
 
+## 1.6.3
+
+**The words light up when they are sung.** A line began where a rough check first noticed the singer, and that check can wake up half a second late, so "Don't you notice how" began after it was sung. And a long held word pulled the words behind it away from the singer, as in "Yes, my love to you". The add-on now listens for every letter of a line (in Japanese for every kana, by the reading), and each one gets the moment at which its beginning is heard best, all of them in their order. In 28 songs with measured word times and usual lyrics files, 88 % of the words are now within a tenth of a second of the singer (1.6.2: 78 %), and 89 % of the first words of the lines (1.6.2: 70 %). In 23 Japanese songs it is 78 % of the words (1.6.2: 67 %). The picture, which was a few frames behind the sound, now keeps step with it.
+
+**Bars only from the singer.**
+
+- A held note could drop by an octave in the middle, because the chord behind the singer was taken for the voice. It looked as if the bar followed the bass. It now stays at the singer's height.
+- A bar ends when the voice has died away, and its echo gives none.
+- What is not clear enough to be the singer, an effect or an instrument that was left in the voice, gives no bar. Where no syllable begins it has to be clearer.
+- A held note is one bar, also where it trembles or is not clear for a moment. A new bar at the same height begins where a new syllable does.
+- A word that only slides from one height to another had no bar; now it has one.
+
+In the 28 songs, the bars with no word near them are down from 24 to 14 seconds of 43 minutes. In 78 parts of other songs, of which there is a recording of the singer alone, the bars at a wrong height are down from 213 to 180 seconds of 37 minutes.
+
+The score is counted as before. The original singers of 28 songs, singing their own song, get 95 % of their notes (before 94 %).
+
+It needs Universal Music Player 2.50.0 or later.
+
 ## 1.6.2
 
 **Lines that began late begin with the singer again.** 1.6.1 could leave out the first words of a line, and their bars, when they were sung well before the time in the lyrics file and the singer rested after them, as in "To you... yes, my love to you" at the beginning of a song. The words of such a line are now looked for at both places, and the line begins where they are really heard.
