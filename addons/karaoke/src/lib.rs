@@ -137,6 +137,8 @@ impl Song {
 const SEEN: f64 = 0.05;
 /// A song that begins with singing waits until there are this many seconds to get ready.
 const READY_S: f64 = 3.0;
+/// A song does not wait longer than this for the page of its video to open.
+const OPENING: Duration = Duration::from_secs(10);
 
 /// A song was sung to its end when this share of its notes has gone by.
 const WHOLE: f64 = 0.9;
@@ -317,7 +319,7 @@ enum Video {
     #[default]
     None,
     /// from a page: the player shows it in a place of its own, and nothing may lie over it
-    Linked,
+    Linked { open: bool },
     /// a file, which lies behind everything and goes along with the song
     File(String),
 }
@@ -325,10 +327,49 @@ enum Video {
 impl Video {
     fn read(m: &Value) -> Video {
         match (m.str_of("video_file"), m.str_of("video")) {
-            ("", "ready" | "loading" | "shown") => Video::Linked,
+            ("", "ready") => Video::Linked { open: false },
+            ("", "loading" | "shown") => Video::Linked { open: true },
             ("", _) => Video::None,
             (file, _) => Video::File(file.to_string()),
         }
+    }
+
+    /// Its page is still to open. The player's window stands still for so long, up to some seconds
+    /// for the first one, and the music goes on.
+    fn opens(&self) -> bool {
+        *self == Video::Linked { open: false }
+    }
+}
+
+/// A song that rests at its beginning: until the page of its video is open, and for as long as it
+/// takes to get ready to sing.
+#[derive(Clone, Copy, Debug)]
+struct Wait {
+    since: Instant,
+    /// the seconds to get ready (0: the song itself gives them)
+    count: f64,
+    /// when it plays (None: they do not count yet)
+    until: Option<Instant>,
+    /// the music rests, and the picture of the song is there: the page may open now
+    still: bool,
+}
+
+impl Wait {
+    fn new(count: f64) -> Wait {
+        Wait { since: Instant::now(), count, until: None, still: false }
+    }
+
+    fn counts(&mut self) {
+        self.until = Some(Instant::now() + Duration::from_secs_f64(self.count));
+    }
+
+    /// The seconds until the song plays.
+    fn left(&self) -> f64 {
+        self.until.map_or(self.count, |t| t.saturating_duration_since(Instant::now()).as_secs_f64())
+    }
+
+    fn over(&self) -> bool {
+        self.until.is_some_and(|t| t <= Instant::now())
     }
 }
 
@@ -365,14 +406,17 @@ pub struct Karaoke {
     setup: bool,
     title: String,
     artist: String,
-    /// the video of the song on the screen
+    /// the video of the song on the screen, and whether the player tells of videos at all
     video: Video,
+    tells: bool,
     /// stops the preparing of a song that is no longer asked for
     stop: Arc<AtomicBool>,
     /// the song was told to begin (once it is ready)
     begun: bool,
-    /// a song that begins with singing: when it is told to play
-    waits: Option<Instant>,
+    /// it rests at its beginning until it is told to play
+    waits: Option<Wait>,
+    /// a song chosen here was told to play: its video is known once the player has it
+    fresh: Option<Instant>,
     /// the song was over when it was told to begin: until it plays, what the player tells is
     /// about its end
     anew: bool,
@@ -430,9 +474,11 @@ impl Karaoke {
             title: String::new(),
             artist: String::new(),
             video: Video::None,
+            tells: false,
             stop: Arc::default(),
             begun: false,
             waits: None,
+            fresh: None,
             anew: false,
             finished: false,
             scores: Scores::default(),
@@ -475,16 +521,28 @@ impl Karaoke {
             Ready::Yes(song) => song.first(),
             _ => None,
         };
-        let short = READY_S - first.unwrap_or(READY_S);
-        self.waits = (short > 0.0).then(|| Instant::now() + Duration::from_secs_f64(short));
-        if self.waits.is_none() {
+        let count = (READY_S - first.unwrap_or(READY_S)).max(0.0);
+        // (the player tells of the video of a song chosen here once it has the song)
+        let comes = self.chosen.is_some() && self.tells;
+        if count == 0.0 && (comes || !self.video.opens()) {
             self.play(path, 0.0);
+            self.fresh = comes.then(Instant::now);
+            return;
         }
+        let mut wait = Wait::new(count);
+        if comes {
+            self.ask("play_song", vec![("path", path.into())]);
+            self.ask("pause", vec![]);
+        } else if !self.video.opens() {
+            wait.still = true;
+            wait.counts();
+        }
+        (self.waits, self.fresh) = (Some(wait), None);
     }
 
     /// The player plays the song from a second of it on.
     fn play(&mut self, path: &str, from: f64) {
-        self.waits = None;
+        (self.waits, self.fresh) = (None, None);
         self.anew = true;
         self.ask("play_song", vec![("path", path.into()), ("position", from.into())]);
     }
@@ -549,6 +607,7 @@ impl Karaoke {
             return;
         }
         (self.choosing, self.follow) = (false, false);
+        self.chosen = Some(path.clone());
         let ready = {
             let s = lock(&self.shared.song);
             s.0 == path && matches!(s.1, Ready::Yes(_))
@@ -558,7 +617,6 @@ impl Karaoke {
         } else {
             self.prepare(song);
         }
-        self.chosen = Some(path);
     }
 
     /// A new song on the screen: it is prepared while the music waits.
@@ -569,7 +627,7 @@ impl Karaoke {
         self.artist = song.artist.clone();
         self.stop.store(true, Ordering::Relaxed);
         self.stop = Arc::default();
-        (self.begun, self.waits, self.finished) = (false, None, false);
+        (self.begun, self.waits, self.fresh, self.finished) = (false, None, None, false);
         self.shared.key.store(0, Ordering::Relaxed);
         lock(&self.shared.sung).clear();
         self.judged = Judged::default();
@@ -604,7 +662,7 @@ impl Karaoke {
         self.open = false;
         self.stop.store(true, Ordering::Relaxed);
         self.perform(false);
-        (self.choosing, self.resting, self.chosen, self.waits) = (false, false, None, None);
+        (self.choosing, self.resting, self.chosen, self.waits, self.fresh) = (false, false, None, None, None);
         (self.setup, self.seeking, self.found, self.looked_at) = (false, None, None, None);
         *lock(&self.shared.song) = (String::new(), Ready::No);
         lock(&self.shared.sung).clear();
@@ -631,6 +689,7 @@ impl Karaoke {
         let mut position = number("position").unwrap_or(0.0);
         self.full = m.get("full_screen").and_then(Value::as_bool).unwrap_or(false);
         self.playing = playing;
+        self.tells = m.get("video").is_some();
         self.duration = number("duration").unwrap_or(0.0);
         let song = m.get("song").filter(|s| !s.str_of("path").is_empty());
         let heard = song.map(|s| s.str_of("path").to_string()).unwrap_or_default();
@@ -659,28 +718,6 @@ impl Karaoke {
         }
         // (while another song is chosen, the player still tells of the one before)
         self.video = if self.chosen.is_none() { Video::read(m) } else { Video::None };
-        // time to get ready: the song rests at its beginning, and the seconds before it count
-        let left = self.waits.map_or(0.0, |w| w.saturating_duration_since(Instant::now()).as_secs_f64());
-        if self.waits.is_some() {
-            if left > 0.0 {
-                if sounds {
-                    self.ask("pause", vec![]);
-                }
-            } else {
-                let path = lock(&self.shared.song).0.clone();
-                self.play(&path, 0.0);
-            }
-            (playing, ended, position) = (false, false, 0.0);
-        } else {
-            // (sung again: the player has not begun yet, and the end of the song is not a new score)
-            self.anew &= ended;
-            if self.anew {
-                (playing, position) = (false, 0.0);
-            }
-        }
-        // what is heard left the transforms a window later than it went in
-        let rate = self.shared.rate.load(Ordering::Relaxed);
-        let now = if left > 0.0 { -left } else { position - if rate > 0 { sound::late(rate) } else { 0.0 } };
         enum Is {
             Empty,
             Soon(f32),
@@ -697,6 +734,37 @@ impl Karaoke {
             };
             (s.0.clone(), is)
         };
+        let begins = matches!(is, Is::Ready(_)) && !self.begun;
+        if begins {
+            self.begin(&path);
+        }
+        // the player has the song that was chosen here: its video has to open as well
+        if self.chosen.is_none() && self.fresh.take().is_some() && self.video.opens() {
+            self.waits = Some(Wait::new(0.0));
+        }
+        // the song rests at its beginning, and the seconds before it count
+        let left = self.waits.map_or(0.0, |w| w.left());
+        let rests = begins || self.waits.is_some();
+        if let Some(wait) = self.waits {
+            if wait.over() {
+                self.play(&path, 0.0);
+            } else if sounds {
+                self.ask("pause", vec![]);
+            }
+        }
+        if rests {
+            // (the player still tells where the song was before)
+            (playing, ended, position) = (false, false, 0.0);
+        } else {
+            // (sung again: the player has not begun yet, and the end of the song is not a new score)
+            self.anew &= ended;
+            if self.anew {
+                (playing, position) = (false, 0.0);
+            }
+        }
+        // what is heard left the transforms a window later than it went in
+        let rate = self.shared.rate.load(Ordering::Relaxed);
+        let now = if left > 0.0 { -left } else { position - if rate > 0 { sound::late(rate) } else { 0.0 } };
         let singing = matches!(is, Is::Ready(_)) && self.begun && playing && !self.finished;
         *lock(&self.shared.clock) = Clock { at: now, when: Instant::now(), runs: singing };
         if let Some(mic) = &self.mic {
@@ -705,6 +773,13 @@ impl Karaoke {
         let (top, height) = look::middle(w, h);
         p.within(top, height);
         let mut steers = false;
+        // (whether the video may open now, or with the next picture)
+        let mut opens = false;
+        // the player does not have the song yet: its picture comes once it is known what it shows
+        let comes = self.chosen.is_some() && match self.waits {
+            Some(w) => w.until.is_none(),
+            None => self.fresh.is_some_and(|t| t.elapsed() < OPENING),
+        };
         match is {
             Is::Empty => p.message(height * 0.5, self.t(T::Choose)),
             Is::Not(why) => p.message(height * 0.5, self.t(why)),
@@ -714,10 +789,8 @@ impl Karaoke {
                 }
                 p.preparing(share, &path, &self.title, &self.artist);
             }
+            Is::Ready(_) if comes => p.preparing(1.0, &path, &self.title, &self.artist),
             Is::Ready(song) => {
-                if !self.begun {
-                    self.begin(&path);
-                }
                 let ended = ended && !self.anew;
                 self.judge(&song, now, ended);
                 if ended && !self.finished && !song.melody.notes.is_empty() {
@@ -736,7 +809,7 @@ impl Karaoke {
                         p.message(height * 0.549, self.t(T::NotHeard));
                     }
                 } else {
-                    self.sing(&mut p, &song, if playing { now + SEEN } else { now });
+                    opens = self.sing(&mut p, &song, if playing { now + SEEN } else { now }) && self.video.opens();
                     steers = true;
                 }
             }
@@ -760,7 +833,7 @@ impl Karaoke {
                 natural: self.settings.natural,
             });
             // (not before the player has begun the song)
-            if !self.anew && self.chosen.is_none() && self.skip(position).is_some() {
+            if !self.anew && self.chosen.is_none() && self.waits.is_none() && self.skip(position).is_some() {
                 p.skipping();
             }
             if self.setup {
@@ -768,6 +841,12 @@ impl Karaoke {
                 let d = lock(&self.shared.devices);
                 let outputs = outputs.as_deref().map(|all| (all, d.output.as_str()));
                 p.setup(&Setup { microphones: &microphones, microphone: &self.settings.microphone, outputs, myself: self.settings.myself, mute: self.mic.as_ref().is_some_and(|m| m.mute()), background: &self.settings.background });
+            }
+        }
+        if let Some(w) = &mut self.waits {
+            w.still |= steers && !sounds;
+            if w.until.is_none() && (!(comes || opens) || w.since.elapsed() > OPENING) {
+                w.counts();
             }
         }
         // (while a song is prepared there is nothing to go along with)
@@ -857,7 +936,8 @@ impl Karaoke {
         }
     }
 
-    fn sing(&self, p: &mut Paint, song: &Song, now: f64) {
+    /// The song at this second of it; whether there is a place for its video.
+    fn sing(&self, p: &mut Paint, song: &Song, now: f64) -> bool {
         let notes = &song.melody.notes;
         let trouble = self.mic.as_ref().map_or(Trouble::Failed, Mic::trouble);
         let hint = match trouble {
@@ -867,10 +947,11 @@ impl Karaoke {
             Trouble::Failed => Some(T::MicFailed),
             Trouble::None => None,
         };
-        let plan = Plan::new(p.w, p.h, self.video == Video::Linked, hint.is_some(), look::over_the_bar(p.full, self.natural_shown()));
+        let plan = Plan::new(p.w, p.h, matches!(self.video, Video::Linked { .. }), hint.is_some(), look::over_the_bar(p.full, self.natural_shown()));
         if let Some(area) = plan.video {
             // (a panel lies over everything: the video goes away for so long)
-            p.video(area, &lock(&self.shared.song).0, !self.setup);
+            let shown = !self.setup && self.waits.is_none_or(|w| w.still);
+            p.video(area, &lock(&self.shared.song).0, shown);
         }
         if let Some(page) = screen::page(&song.pages, now) {
             p.bar(&plan, &song.melody, page, &self.judged, &lock(&self.shared.sung), self.late, now);
@@ -890,6 +971,7 @@ impl Karaoke {
             p.title(&plan, &self.title, &self.artist);
         }
         p.lyrics(&plan, &song.lines, now);
+        plan.video.is_some() && !self.setup
     }
 
     /// The switch for the singer's own colour is on the screen: there is a voice in another key.
@@ -1452,14 +1534,15 @@ mod tests {
         // sung at once: the music rests at the beginning, whatever the player still tells
         *lock(&k.shared.song) = ("/a.flac".into(), Ready::Yes(Arc::new(song(0.6))));
         k.begun = false;
-        assert_eq!(frame(&mut k, "playing", 0.4), [""; 0]);
-        let left = k.waits.unwrap().saturating_duration_since(Instant::now()).as_secs_f64();
+        assert_eq!(frame(&mut k, "playing", 0.4), ["pause"]);
+        let left = k.waits.unwrap().left();
         assert!((1.5..=2.4).contains(&left), "{left}");
         assert_eq!(frame(&mut k, "playing", 0.4), ["pause"]);
         let clock = lock(&k.shared.clock).at;
         assert!((-2.4..-1.5).contains(&clock), "{clock}");
         // then it plays, once
-        k.waits = Some(Instant::now());
+        let over = Wait { until: Some(Instant::now()), ..Wait::new(2.4) };
+        k.waits = Some(over);
         assert_eq!(frame(&mut k, "paused", 0.4), ["play_song"]);
         assert_eq!(frame(&mut k, "playing", 0.0), [""; 0]);
         // who is ready need not wait, and sings it again after the same time
@@ -1472,9 +1555,124 @@ mod tests {
         k.query = "aimer".into();
         press(&mut k, "choose");
         assert!(k.choosing && k.query == "aimer");
-        k.waits = Some(Instant::now());
+        k.waits = Some(over);
         assert_eq!(press(&mut k, "back"), [""; 0]);
-        assert!(k.waits.is_some_and(|w| w > Instant::now()));
+        assert!(k.waits.is_some_and(|w| w.left() > 1.0));
+    }
+
+    /// The player's window with the song `/a.flac` and its video, as far as Karaoke has to do with
+    /// it: opening the video's page stops it for a while.
+    struct Window<'a> {
+        k: Karaoke,
+        asked: &'a Mutex<(Vec<&'static str>, String, Vec<String>)>,
+        song: &'static str,
+        plays: bool,
+        /// what it tells of the video (nothing: an older player)
+        video: &'static str,
+        /// the last picture had a place for the video
+        place: bool,
+    }
+
+    impl Window<'_> {
+        /// Does what it was asked for.
+        fn obey(&mut self) -> Vec<String> {
+            let asked = std::mem::take(&mut lock(self.asked).2);
+            for call in &asked {
+                match call.as_str() {
+                    "play_song" => (self.song, self.plays) = ("/a.flac", true),
+                    "pause" => self.plays = false,
+                    _ => {}
+                }
+            }
+            asked
+        }
+
+        /// One picture; what it was asked for, and whether the page opened.
+        fn picture(&mut self) -> (Vec<String>, bool) {
+            let state = if self.plays { "playing" } else { "paused" };
+            let video = match (self.video, self.song) {
+                ("", _) => String::new(),
+                (video, "/a.flac") => format!(r#", "video": "{video}""#),
+                _ => r#", "video": "none""#.into(),
+            };
+            let m = format!(r#"{{"event": "frame", "width": 1280, "height": 800, "state": "{state}", "position": 0.1, "duration": 40, "song": {{"path": "{}"}}{video}}}"#, self.song);
+            let v = self.k.stage(&parse(&m).unwrap());
+            let asked = self.obey();
+            let shapes = v.get("stage").unwrap().get("shapes").unwrap().as_array();
+            let opens = self.video == "ready" && shapes.iter().any(|s| s.str_of("kind") == "video");
+            if opens {
+                assert!(!self.plays, "the music goes on while the page opens");
+                assert!(self.place, "the window stands still before the song's picture is there");
+                std::thread::sleep(Duration::from_millis(400));
+                self.video = "loading";
+            }
+            self.place = shapes.iter().any(|s| s.str_of("kind") == "cover" && s.get("round").and_then(Value::as_f64) == Some(0.0));
+            (asked, opens)
+        }
+    }
+
+    #[test]
+    fn a_song_waits_until_the_page_of_its_video_is_open() {
+        let asked = Mutex::new((vec![], String::new(), vec![]));
+        let host = player(&asked);
+        let song = |first: f64| {
+            let melody = Melody { notes: vec![melody::Note { start: first, end: first + 1.0, semitone: 60, sure: 1.0 }], step: 0.0116, ..Melody::default() };
+            Arc::new(Song { mask: Mask::flat(4, 0), melody, lines: vec![], pages: vec![] })
+        };
+        let entry = Entry { path: "/a.flac".into(), title: "A".into(), artist: "B".into(), duration: 40.0 };
+        let window = |first: f64, song_now: &'static str, video: &'static str| {
+            let mut k = Karaoke::new(unsafe { Host::from_raw(&host) });
+            *lock(&k.shared.song) = ("/a.flac".into(), Ready::Yes(song(first)));
+            (k.open, k.on, k.choosing) = (true, true, song_now != "/a.flac");
+            let mut w = Window { k, asked: &asked, song: song_now, plays: true, video, place: false };
+            // (chosen in the list, over which another song may play)
+            if w.k.choosing {
+                w.picture();
+                w.k.choose(&entry);
+            }
+            w
+        };
+        // one that begins with singing, or after a while; one chosen in the list, or the player's
+        for (first, count, chosen) in [(0.6, 2.4, true), (0.6, 2.4, false), (8.0, 0.0, true), (8.0, 0.0, false)] {
+            let mut w = window(first, if chosen { "/b.flac" } else { "/a.flac" }, "ready");
+            w.obey();
+            let pictures = (0..20).position(|_| w.picture().1).expect("the page opens");
+            assert!(pictures <= 4, "{pictures}");
+            // the time to get ready begins now
+            w.picture();
+            let left = w.k.waits.expect("it rests until then").left();
+            assert!((count - 0.2..=count).contains(&left), "{left} of {count}");
+            w.k.waits.as_mut().unwrap().until = Some(Instant::now());
+            assert_eq!(w.picture(), (vec!["play_song".to_string()], false));
+            assert_eq!((w.picture(), w.k.waits.is_none(), w.plays), ((vec![], false), true, true));
+            // sung again with the page there: at once, or after the same time
+            let again = parse(r#"{"key": "again", "value": true}"#).unwrap();
+            w.k.input(&again);
+            assert_eq!(w.obey().len(), usize::from(count == 0.0));
+            assert_eq!(w.k.waits.is_some_and(|w| w.until.is_some()), count > 0.0);
+        }
+        // a song without one, and an older player, which does not tell of any
+        for video in ["none", ""] {
+            let mut w = window(8.0, "/b.flac", video);
+            assert_eq!(w.obey(), ["play_song"], "{video}");
+            assert_eq!((w.picture(), w.picture()), ((vec![], false), (vec![], false)));
+            let mut w = window(0.6, "/b.flac", video);
+            let calls: &[&str] = if video.is_empty() { &[] } else { &["play_song", "pause"] };
+            assert_eq!(w.obey(), calls, "{video}");
+            w.picture();
+            assert!(w.k.waits.is_some_and(|w| w.until.is_some()), "{video}");
+        }
+        // a page that does not open is not waited for, nor one without a place for it
+        let mut w = window(8.0, "/a.flac", "ready");
+        w.k.setup = true;
+        w.picture();
+        assert!(w.k.waits.is_some_and(|w| w.over()));
+        let mut w = window(8.0, "/a.flac", "ready");
+        w.picture();
+        assert!(w.k.waits.is_some_and(|w| w.until.is_none()));
+        w.k.waits.as_mut().unwrap().since = Instant::now().checked_sub(OPENING * 2).unwrap();
+        w.picture();
+        assert!(w.k.waits.is_some_and(|w| w.over()));
     }
 
     #[test]
@@ -1492,13 +1690,13 @@ mod tests {
             let follow = back.get("follow").and_then(Value::as_bool).unwrap();
             (back.str_of("file").to_string(), follow, shapes.iter().filter(|s| s.str_of("kind") == "video").count())
         };
-        let (file, page) = (r#", "video": "none", "video_file": "/v/a.mkv""#, r#", "video": "ready""#);
+        let (file, page, open) = (r#", "video": "none", "video_file": "/v/a.mkv""#, r#", "video": "ready""#, r#", "video": "shown""#);
         let sea = |places: usize| ("/v/sea.mp4".to_string(), false, places);
         for none in ["", r#", "video": "none""#, r#", "video": "failed""#] {
             assert_eq!(frame(&mut k, none), sea(0), "{none}");
         }
         assert_eq!(frame(&mut k, file), ("/v/a.mkv".into(), true, 0));
-        assert_eq!(frame(&mut k, page), sea(1));
+        assert_eq!((frame(&mut k, page), frame(&mut k, open)), (sea(1), sea(1)));
         // a panel lies over everything, but not over a page of the system
         k.setup = true;
         assert_eq!((frame(&mut k, file), frame(&mut k, page)), (("/v/a.mkv".into(), true, 0), sea(0)));

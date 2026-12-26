@@ -348,19 +348,23 @@ impl Paint {
         let x = w - 28.0 * u - long;
         self.rect((x, y, long, tall), tall / 2.0, "#ffffff24");
         self.sign(Icon::Search, (x + 20.0 * u, y + 16.0 * u, 18.0 * u, 18.0 * u), SOFT);
+        let (left, room) = (x + 50.0 * u, long - 70.0 * u);
         self.shapes.push(obj(vec![
             ("kind", s("field")),
             ("key", s("query")),
-            ("x", num(x + 50.0 * u)),
+            ("x", num(left)),
             ("y", num(y)),
-            ("w", num(long - 70.0 * u)),
+            ("w", num(room)),
             ("h", num(tall)),
             ("size", num(18.0 * u)),
             ("value", s(query)),
-            ("hint", s(self.t(T::Search))),
             ("fill", s(WHITE)),
             ("focus", true.into()),
         ]));
+        // (the player has a `hint` for it, but in its theme's own colour, which is dark in a light one)
+        if query.is_empty() {
+            self.text_in(left, y + tall / 2.0, room, 18.0 * u, "left", SOFT, self.t(T::Search));
+        }
         if let Some(found) = found {
             if found.total == 0 {
                 self.text(w / 2.0, h * 0.5, 20.0 * u, "center", SOFT, self.t(if query.trim().is_empty() { T::NoSongs } else { T::NoMatch }));
@@ -748,6 +752,19 @@ mod tests {
     /// The texts of a picture, those of its lists too.
     fn texts(shapes: &[Value]) -> Vec<String> {
         shapes.iter().flat_map(|v| if v.str_of("kind") == "scroll" { texts(v.get("shapes").unwrap().as_array()) } else { vec![v.str_of("text").to_string()] }).filter(|t| !t.is_empty()).collect()
+    }
+
+    #[test]
+    fn the_search_box_says_what_it_is_for_until_something_is_typed() {
+        let told = |query: &str| {
+            let mut p = Paint::new(1280.0, 800.0, false);
+            p.choice(&Grid::new(1280.0, 800.0, false), query, None, None, &|_| vec![]);
+            // (not as the player's own hint, which can be dark on dark)
+            assert!(p.shapes.iter().all(|v| v.get("hint").is_none()));
+            texts(&p.shapes)
+        };
+        assert_eq!(told(""), [text(false, T::Choose), text(false, T::Search)]);
+        assert_eq!(told("sea"), [text(false, T::Choose)]);
     }
 
     #[test]
