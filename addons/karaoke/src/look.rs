@@ -5,15 +5,17 @@
 
 use ump_addon::json::{obj, Value};
 
-use crate::screen::{num, s, Area, Paint, GOOD, SOFT, WHITE};
-use crate::text::T;
+use crate::scores::{best, Score};
+use crate::screen::{num, s, Area, Beside, Paint, GOOD, SOFT, WHITE};
+use crate::text::{text, T};
 
 const PILL: &str = "#ffffff1f";
 const DARK: &str = "#141830";
 const CARD: &str = "#ffffff14";
 const SHEET: &str = "#10162c";
-/// The most devices shown without scrolling.
+/// The most devices and scores shown without scrolling.
 const MICS: usize = 4;
+const SCORES: usize = 8;
 
 /// A song in the list, as the player gives it.
 #[derive(Clone, Debug, Default, PartialEq)]
@@ -38,6 +40,11 @@ impl Entry {
     pub fn key(&self) -> String {
         let hash = self.path.bytes().fold(0xcbf2_9ce4_8422_2325u64, |h, b| (h ^ b as u64).wrapping_mul(0x0100_0000_01b3));
         format!("song:{hash:016x}")
+    }
+
+    /// The key of the button with its scores.
+    pub fn scores_key(&self) -> String {
+        self.key().replacen("song", "scores", 1)
     }
 }
 
@@ -122,6 +129,7 @@ enum Icon {
     Full(bool),
     Search,
     Cross,
+    Podium,
 }
 
 /// What the bar below the lyrics shows.
@@ -272,6 +280,11 @@ impl Paint {
                 }
             }
             Icon::Search => lines = vec![at(&arc(0.42, 0.42, 0.38, 0.0, 360.0)), at(&[(0.7, 0.7), (1.02, 1.02)])],
+            Icon::Podium => {
+                for (left, top) in [(0.0, 0.45), (0.36, 0.05), (0.72, 0.65)] {
+                    self.rect((x + w * left, y + h * top, w * 0.28, h * (1.0 - top)), 1.0, color);
+                }
+            }
             Icon::Cross => lines = vec![at(&[(0.05, 0.05), (0.95, 0.95)]), at(&[(0.95, 0.05), (0.05, 0.95)])],
         }
         for l in lines {
@@ -310,8 +323,8 @@ impl Paint {
     }
 
     /// The list of songs with its search box; `waiting`: the song below it with the key and the
-    /// name of its button.
-    pub fn choice(&mut self, grid: &Grid, query: &str, found: Option<&Found>, waiting: Option<(&Entry, &str, T)>) {
+    /// name of its button; `scores`: those of a song.
+    pub fn choice<'a>(&mut self, grid: &Grid, query: &str, found: Option<&Found>, waiting: Option<(&Entry, &str, T)>, scores: &dyn Fn(&Entry) -> Vec<&'a Score>) {
         self.hall();
         let u = self.whole();
         let (w, h) = self.full;
@@ -346,7 +359,7 @@ impl Paint {
             for (i, song) in found.list.iter().enumerate() {
                 let i = found.from + i;
                 let at = ((i % grid.columns) as f64 * each, (i / grid.columns) as f64 * grid.row, each - 12.0 * u, grid.row - 10.0 * u);
-                self.card(at, song, u);
+                self.card(at, song, u, &scores(song));
             }
             let cards = std::mem::replace(&mut self.shapes, outer);
             self.shapes.push(obj(vec![
@@ -372,15 +385,29 @@ impl Paint {
         }
     }
 
-    fn card(&mut self, (x, y, w, h): Area, song: &Entry, u: f64) {
+    fn card(&mut self, (x, y, w, h): Area, song: &Entry, u: f64, scores: &[&Score]) {
         self.button(&song.key(), (x, y, w, h), 12.0 * u, Some(CARD), "");
         let pad = 8.0 * u;
         self.cover((x + pad, y + pad, h - 2.0 * pad), 7.0 * u, &song.path);
         let left = x + h + 4.0 * u;
-        let room = w - h - 80.0 * u;
+        let (long, tall) = (118.0 * u, 28.0 * u);
+        let room = w - h - if scores.is_empty() { 80.0 * u } else { long + 30.0 * u };
         self.line((left, y + h * 0.35, room), 18.0 * u, "left", WHITE, &song.title);
         self.line((left, y + h * 0.7, room), 14.0 * u, "left", SOFT, &song.artist);
-        self.text(x + w - 16.0 * u, y + h / 2.0, 14.0 * u, "right", SOFT, &clock(song.duration));
+        let right = x + w - 16.0 * u;
+        if scores.is_empty() {
+            self.text(right, y + h / 2.0, 14.0 * u, "right", SOFT, &clock(song.duration));
+            return;
+        }
+        // the best score, which opens them all, over the song's length
+        let at = (right - long + 4.0 * u, y + 7.0 * u, long, tall);
+        self.button(&song.scores_key(), at, tall / 2.0, Some(PILL), self.t(T::Scores));
+        let (words, color) = match best(scores) {
+            Some(s) => (format!("{} {:.3}", self.t(T::Best), s.points), GOOD),
+            None => (self.t(T::Scores).to_string(), WHITE),
+        };
+        self.text_in(at.0 + long / 2.0, at.1 + tall / 2.0, long - 14.0 * u, 14.0 * u, "center", color, &words);
+        self.text(right, y + h * 0.74, 14.0 * u, "right", SOFT, &clock(song.duration));
     }
 
     /// A song being prepared: its cover and how far it is (`within()` first).
@@ -459,41 +486,96 @@ impl Paint {
         self.pill("skip", ((w - wide) / 2.0, h - BOTTOM * u - tall - 22.0 * u, wide, tall), Icon::Next, T::Skip, true);
     }
 
-    /// The buttons under the score.
-    pub fn after(&mut self, next: bool) {
+    /// The buttons under the score; `next`: another song follows, `scores`: there are some to look at.
+    pub fn after(&mut self, next: bool, scores: bool) {
         let u = self.whole();
         let (w, h) = self.full;
         let (y, wide, tall, gap) = (h - 78.0 * u, 240.0 * u, 54.0 * u, 16.0 * u);
-        let buttons: &[(&str, Icon, T)] = if next {
-            &[("again", Icon::Again, T::Again), ("next", Icon::Next, T::Next), ("choose", Icon::List, T::Another)]
-        } else {
-            &[("again", Icon::Again, T::Again), ("choose", Icon::List, T::Another)]
-        };
+        let all = [("again", Icon::Again, T::Again, true), ("next", Icon::Next, T::Next, next), ("choose", Icon::List, T::Another, true), ("scores", Icon::Podium, T::Scores, scores)];
+        let buttons: Vec<_> = all.into_iter().filter(|b| b.3).collect();
         let n = buttons.len() as f64;
         let left = (w - n * wide - (n - 1.0) * gap) / 2.0;
-        for (i, (key, icon, name)) in buttons.iter().enumerate() {
+        for (i, (key, icon, name, _)) in buttons.iter().enumerate() {
             self.pill(key, (left + i as f64 * (wide + gap), y, wide, tall), *icon, *name, i == 0);
         }
     }
 
-    /// The panel for the microphone, the output, one's own voice and the background; a click beside it
-    /// closes it.
-    pub fn setup(&mut self, b: &Setup) {
+    /// A song's scores in a panel, the newest first; a click beside it closes it.
+    pub fn scores(&mut self, song: &Entry, all: &[&Score]) {
         let u = self.whole();
-        let (w, h) = self.full;
-        self.button("setup-away", (0.0, 0.0, w, h), 0.0, Some("#05070f99"), "");
-        let long = |names: Option<&[String]>| names.map_or(1, |n| n.len() + 1);
-        let rows = long(Some(b.microphones)).max(long(b.outputs.map(|o| o.0))).min(MICS);
         let row = 46.0 * u;
-        let (wide, tall) = (900.0 * u, 276.0 * u + rows as f64 * row);
+        let tall = all.len().clamp(1, SCORES) as f64 * row;
+        let (x, y) = self.sheet("scores", 660.0 * u, 122.0 * u + tall);
+        let (left, room) = (x + 28.0 * u, 604.0 * u);
+        self.text(left, y + 36.0 * u, 22.0 * u, "left", WHITE, self.t(T::Scores));
+        let name = if song.artist.is_empty() { song.title.clone() } else { format!("{} — {}", song.title, song.artist) };
+        self.line((left, y + 68.0 * u, room - 50.0 * u), 15.0 * u, "left", SOFT, &name);
+        let top = best(all);
+        // (it may be far down in the list)
+        if let Some(b) = top {
+            self.text(left + room - 56.0 * u, y + 36.0 * u, 18.0 * u, "right", GOOD, &format!("{} {:.3}", self.t(T::Best), b.points));
+        }
+        let outer = std::mem::take(&mut self.shapes);
+        for (i, score) in all.iter().rev().enumerate() {
+            let (y, wide) = (i as f64 * row, room - 14.0 * u);
+            let half = y + (row - 6.0 * u) / 2.0;
+            let first = top.is_some_and(|t| std::ptr::eq(t, *score));
+            self.rect((0.0, y, wide, row - 6.0 * u), 10.0 * u, if first { "#ffd84a24" } else { CARD });
+            let (day, hour) = score.moment(self.ja);
+            self.text(16.0 * u, half, 16.0 * u, "left", WHITE, &day);
+            self.text(172.0 * u, half, 15.0 * u, "left", SOFT, &hour);
+            let mut more = vec![];
+            if let Some(at) = score.until {
+                more.push(self.t(T::Until).replace("{}", &clock(at)));
+            }
+            if score.key != 0 {
+                more.push(format!("{} {:+}", self.t(T::Key), score.key));
+            }
+            self.line((238.0 * u, half, 180.0 * u), 14.0 * u, "left", SOFT, &more.join(" · "));
+            let color = if first { GOOD } else { WHITE };
+            if first {
+                self.text(wide - 104.0 * u, half, 14.0 * u, "right", color, self.t(T::Best));
+            }
+            self.text(wide - 16.0 * u, half, 20.0 * u, "right", color, &format!("{:.3}", score.points));
+        }
+        let rows = std::mem::replace(&mut self.shapes, outer);
+        self.shapes.push(obj(vec![
+            ("kind", s("scroll")),
+            ("key", s(&format!("{}-list", song.scores_key()))),
+            ("x", num(left)),
+            ("y", num(y + 94.0 * u)),
+            ("w", num(room)),
+            ("h", num(tall)),
+            ("long", num(all.len() as f64 * row - 6.0 * u)),
+            ("shapes", Value::Arr(rows)),
+        ]));
+    }
+
+    /// A panel in the middle over a darker screen, with a cross to close it: where it begins.
+    fn sheet(&mut self, key: &str, wide: f64, tall: f64) -> (f64, f64) {
+        let u = unit(self.full.0, self.full.1);
+        let (w, h) = self.full;
+        self.button(&format!("{key}-away"), (0.0, 0.0, w, h), 0.0, Some("#05070f99"), "");
         let (x, y) = ((w - wide) / 2.0, (h - tall) / 2.0);
         // (a click on the panel itself does nothing)
         self.button("panel", (x, y, wide, tall), 18.0 * u, Some(SHEET), "");
         if let Some(Value::Obj(v)) = self.shapes.last_mut() {
             v.push(("over".into(), "#00000000".into()));
         }
+        self.round(&format!("{key}-close"), (x + wide - 58.0 * u, y + 18.0 * u, 36.0 * u), Icon::Cross, T::Close, false);
+        (x, y)
+    }
+
+    /// The panel for the microphone, the output, one's own voice and the background; a click beside it
+    /// closes it.
+    pub fn setup(&mut self, b: &Setup) {
+        let u = self.whole();
+        let long = |names: Option<&[String]>| names.map_or(1, |n| n.len() + 1);
+        let rows = long(Some(b.microphones)).max(long(b.outputs.map(|o| o.0))).min(MICS);
+        let row = 46.0 * u;
+        let (wide, tall) = (900.0 * u, 276.0 * u + rows as f64 * row);
+        let (x, y) = self.sheet("setup", wide, tall);
         let (left, room) = (x + 28.0 * u, wide - 56.0 * u);
-        self.round("setup-close", (x + wide - 58.0 * u, y + 18.0 * u, 36.0 * u), Icon::Cross, T::Close, false);
         // what goes in on the left, where it comes out on the right
         let mut y = y + 36.0 * u;
         let half = (room - 28.0 * u) / 2.0;
@@ -565,6 +647,25 @@ impl Paint {
     }
 }
 
+/// What the result says next to the song's other scores: `all` ends with this one.
+pub fn compared(ja: bool, all: &[&Score]) -> Beside {
+    let Some((now, before)) = all.split_last() else { return Beside::default() };
+    let t = |t: T| text(ja, t);
+    let top = best(before);
+    let better = now.until.is_none() && top.is_some_and(|b| now.points > b.points);
+    let words = match now.until {
+        Some(at) => t(T::EndedAt).replace("{}", &clock(at)),
+        None if better => t(T::NewBest).to_string(),
+        None if before.is_empty() => t(T::FirstScore).to_string(),
+        None => String::new(),
+    };
+    let told = |name: T, s: &Score| format!("{} {:.3}", t(name), s.points);
+    let last = before.last().copied();
+    // (the only one before was both)
+    let top = top.filter(|b| last.is_none_or(|l| !std::ptr::eq(*b, l)) || before.len() > 1);
+    Beside { now: words, better, before: top.map(|s| told(T::BestBefore, s)).into_iter().chain(last.map(|s| told(T::LastTime, s))).collect::<Vec<_>>().join(" · ") }
+}
+
 /// The name of the list for these words, under which the player keeps how far it was scrolled.
 pub fn list_key(query: &str) -> String {
     format!("songs:{}", query.chars().take(150).collect::<String>())
@@ -599,15 +700,20 @@ mod tests {
             for ja in [false, true] {
                 let mut p = Paint::new(w, h, ja);
                 let song = Entry { path: "/m/a.flac".into(), title: "A".into(), artist: "B".into(), duration: 200.0 };
-                p.choice(&Grid::new(w, h, true), "", Some(&songs(4)), Some((&song, "back", T::GoOn)));
+                let sung = [Score { points: 92.431, ..Score::default() }, Score { points: 100.0, until: Some(80.0), key: -6, ..Score::default() }];
+                let of = |e: &Entry| sung.iter().filter(|_| e.title != "Song 3").collect::<Vec<_>>();
+                p.choice(&Grid::new(w, h, true), "", Some(&songs(4)), Some((&song, "back", T::GoOn)), &of);
                 p.top(true, Some(("A", "B")), true);
                 p.steering(&Steering { playing: true, at: 3.0, duration: 200.0, seeking: None, key: -2, keys: 6, vocals: 100.0, natural: true });
                 p.skipping();
-                p.after(true);
+                p.after(true, true);
                 let outputs = Some((&mics[..4], "")).filter(|_| w > 1000.0);
                 p.setup(&Setup { microphones: &mics, microphone: "Microphone 3", outputs, myself: 20.0, mute: ja, background: "/v/sea.mp4" });
+                // (another picture: only one panel is open at a time)
+                let mut q = Paint::new(w, h, ja);
+                q.scores(&song, &sung.iter().cycle().take(30).collect::<Vec<_>>());
                 let mut keys = vec![];
-                for v in &p.shapes {
+                for v in p.shapes.iter().chain(q.shapes.iter().filter(|v| v.str_of("key") != "panel")) {
                     if !matches!(v.str_of("kind"), "button" | "slider" | "field" | "scroll") {
                         continue;
                     }
@@ -618,11 +724,62 @@ mod tests {
                     assert!(!keys.contains(&key) || key == "choose" || key == "again", "{key} is there twice");
                     keys.push(key);
                 }
-                for key in ["query", "songs:", "back", "choose", "full", "close", "seek", "play", "again", "down", "keep", "up", "singer", "vocals", "natural", "setup", "finish", "skip", "next", "microphones", "myself", "background", "cover"] {
+                for key in ["query", "songs:", "back", "choose", "full", "close", "seek", "play", "again", "down", "keep", "up", "singer", "vocals", "natural", "setup", "finish", "skip", "next", "scores", "scores-close", "microphones", "myself", "background", "cover"] {
                     assert!(keys.iter().any(|k| k == key), "{key} is there: {keys:?}");
                 }
+                assert!(keys.contains(&format!("{}-list", song.scores_key())), "{keys:?}");
             }
         }
+    }
+
+    /// The texts of a picture, those of its lists too.
+    fn texts(shapes: &[Value]) -> Vec<String> {
+        shapes.iter().flat_map(|v| if v.str_of("kind") == "scroll" { texts(v.get("shapes").unwrap().as_array()) } else { vec![v.str_of("text").to_string()] }).filter(|t| !t.is_empty()).collect()
+    }
+
+    #[test]
+    fn a_song_tells_its_best_score_and_all_of_them() {
+        let of = |points: f64, until: Option<f64>| Score { points, until, ..Score::default() };
+        let all = [of(90.233, None), of(98.0, Some(80.0)), of(88.12, None)];
+        let song = Entry { path: "/m/a.flac".into(), title: "A".into(), duration: 200.0, ..Entry::default() };
+        let card = |scores: &[&Score]| {
+            let mut p = Paint::new(1280.0, 800.0, false);
+            p.card((0.0, 0.0, 600.0, 68.0), &song, 1.0, scores);
+            (texts(&p.shapes), p.shapes.iter().any(|v| v.str_of("key") == song.scores_key()))
+        };
+        assert_eq!(card(&[]), (vec!["A".into(), "3:20".into()], false));
+        assert_eq!(card(&all.iter().collect::<Vec<_>>()), (vec!["A".into(), "Best 90.233".into(), "3:20".into()], true));
+        // one that was ended early is no best one, but it is there
+        assert_eq!(card(&[&all[1]]), (vec!["A".into(), "Your scores".into(), "3:20".into()], true));
+        let mut p = Paint::new(1280.0, 800.0, false);
+        p.scores(&song, &all.iter().collect::<Vec<_>>());
+        let told = texts(&p.shapes);
+        let points: Vec<&String> = told.iter().filter(|t| t.contains('.')).collect();
+        assert_eq!(points, ["Best 90.233", "88.120", "98.000", "90.233"]);
+        assert_eq!(told.iter().filter(|t| *t == "Best").count(), 1);
+        assert_eq!(told[told.iter().position(|t| t == "Best").unwrap() + 1], "90.233");
+        assert!(told.contains(&"until 1:20".to_string()), "{told:?}");
+    }
+
+    #[test]
+    fn a_result_is_set_beside_the_scores_before() {
+        let of = |points: f64, until: Option<f64>| Score { points, until, ..Score::default() };
+        let (low, high, part) = (of(80.0, None), of(90.0, None), of(99.0, Some(61.0)));
+        let told = |all: &[&Score]| {
+            let b = compared(false, all);
+            (b.now, b.better, b.before)
+        };
+        let is = |now: &str, better: bool, before: &str| (now.to_string(), better, before.to_string());
+        assert_eq!(told(&[]), is("", false, ""));
+        assert_eq!(told(&[&low]), is("Your first score for this song", false, ""));
+        assert_eq!(told(&[&low, &high]), is("New best!", true, "Last time 80.000"));
+        assert_eq!(told(&[&high, &low, &low]), is("", false, "Best before 90.000 · Last time 80.000"));
+        assert_eq!(told(&[&high, &high]), is("", false, "Last time 90.000"));
+        // what was not sung to the end is neither a best score nor one to beat
+        assert_eq!(told(&[&low, &part]), is("Ended at 1:01, so it does not count as your best", false, "Last time 80.000"));
+        assert_eq!(told(&[&low, &part, &high]), is("New best!", true, "Best before 80.000 · Last time 99.000"));
+        assert_eq!(told(&[&part, &low]), is("", false, "Last time 99.000"));
+        assert_eq!(compared(true, &[&low, &high]).now, "自己ベスト更新！");
     }
 
     #[test]

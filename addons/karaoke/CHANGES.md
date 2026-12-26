@@ -1,5 +1,18 @@
 # Karaoke
 
+## 1.7.0
+
+**Your scores are kept.** The score of every song you finish is saved on this computer, from this version on.
+
+- In the list of songs, a song that you have sung to its end shows your best score. A click on it opens all scores of that song, with the date, the time and the key you sang in.
+- After a song, the result tells whether it is a new best, what your best was before, and what you got the last time. **Your scores** shows them all there too.
+- A song that you end early with **Finish and score** is kept with the moment at which it ended, but it is never your best score. A song in which the microphone heard nothing is not kept.
+- A song that is renamed or moved to another folder keeps its scores.
+
+The scores are in the file `scores.jsonl` in the folder `data/ump.karaoke` of the player's add-ons folder. It is a text file with one line for each song you sang, the newest one last. It stays when the add-on is updated or removed, and nothing of it leaves the computer. Scores from before this version were not kept, so they cannot be shown.
+
+It needs Universal Music Player 2.50.0 or later.
+
 ## 1.6.3
 
 **The words light up when they are sung.** A line began where a rough check first noticed the singer, and that check can wake up half a second late, so "Don't you notice how" began after it was sung. And a long held word pulled the words behind it away from the singer, as in "Yes, my love to you". The add-on now listens for every letter of a line (in Japanese for every kana, by the reading), and each one gets the moment at which its beginning is heard best, all of them in their order. In 28 songs with measured word times and usual lyrics files, 88 % of the words are now within a tenth of a second of the singer (1.6.2: 78 %), and 89 % of the first words of the lines (1.6.2: 70 %). In 23 Japanese songs it is 78 % of the words (1.6.2: 67 %). The picture, which was a few frames behind the sound, now keeps step with it.
