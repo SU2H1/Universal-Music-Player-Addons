@@ -6,12 +6,14 @@
 //! * `pitch`, `melody`: the notes to sing, read from that voice; `readings`, `words`: the lyrics
 //!   with furigana and a time for each piece (`align`: wrong times in the lyrics put right;
 //!   `speech`: when each word is heard);
-//! * `sound`: what is heard; `mic`, `score`: what is sung, and how well;
+//! * `sound`: what is heard; `mic`, `score`: what is sung, and how well; `scores`: the scores
+//!   that are kept;
 //! * `screen`, `look`, `text`: what is shown (Karaoke is the whole screen: the player draws no
 //!   bar and no list of its own); this file ties them to the player (`Karaoke`).
 //!
 //! A song is prepared in a thread of its own when the screen opens with it (about six
-//! seconds for each minute of music on four cores; the music waits); nothing is kept on the disk.
+//! seconds for each minute of music on four cores; the music waits).  Of all this only the
+//! scores are kept on the disk.
 
 pub mod align;
 pub mod ear;
@@ -23,6 +25,7 @@ pub mod net;
 pub mod pitch;
 pub mod readings;
 pub mod score;
+pub mod scores;
 pub mod screen;
 pub mod separate;
 pub mod singer;
@@ -36,6 +39,7 @@ pub mod words;
 #[used]
 static NOTICES: &str = include_str!("../NOTICES.txt");
 
+use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU32, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, OnceLock};
 use std::time::{Duration, Instant};
@@ -51,7 +55,8 @@ use mic::{Clock, Mic, Trouble};
 use net::Net;
 use readings::Dictionary;
 use score::{Judged, Sung};
-use screen::{Paint, Skip};
+use scores::{Score, Scores};
+use screen::{Beside, Paint, Skip};
 use separate::Mask;
 use sound::{Sound, Wish};
 use speech::Speech;
@@ -132,6 +137,9 @@ impl Song {
 const SEEN: f64 = 0.05;
 /// A song that begins with singing waits until there are this many seconds to get ready.
 const READY_S: f64 = 3.0;
+
+/// A song was sung to its end when this share of its notes has gone by.
+const WHOLE: f64 = 0.9;
 
 /// A line with notes for less of its time than this is looked at again.
 const POOR: f64 = 0.4;
@@ -347,6 +355,14 @@ pub struct Karaoke {
     anew: bool,
     /// the result is on the screen
     finished: bool,
+    scores: Scores,
+    /// this time's score was counted: it is among them (`kept`), or nothing was heard
+    counted: bool,
+    kept: bool,
+    /// it could not be written
+    unsaved: bool,
+    /// the song whose scores are looked at
+    looked_at: Option<Entry>,
     mic: Option<Mic>,
     late: f64,
     judged: Judged,
@@ -395,6 +411,11 @@ impl Karaoke {
             waits: None,
             anew: false,
             finished: false,
+            scores: Scores::default(),
+            counted: false,
+            kept: false,
+            unsaved: false,
+            looked_at: None,
             mic: None,
             late: 0.0,
             judged: Judged::default(),
@@ -424,7 +445,7 @@ impl Karaoke {
         lock(&self.shared.sung).clear();
         self.judged = Judged::default();
         self.judged_at = None;
-        self.finished = false;
+        (self.finished, self.counted, self.kept, self.unsaved) = (false, false, false, false);
         self.begun = true;
         let first = match &lock(&self.shared.song).1 {
             Ready::Yes(song) => song.first(),
@@ -467,6 +488,17 @@ impl Karaoke {
             let key = shared.key.load(Ordering::Relaxed) as f32;
             hear(&mut lock(&shared.sung), Sung { at, pitch: h.pitch.map(|p| p - key), other: h.other.map(|p| p - key), level: h.level });
         }));
+    }
+
+    /// The scores that were kept, from the add-on's own folder.
+    fn remember(&mut self) {
+        let told = self.ask("folders", vec![]).map(|f| f.str_of("data").to_string()).filter(|d| !d.is_empty());
+        let Some(folder) = told.map(PathBuf::from).or_else(scores::folder) else { return };
+        let (scores, read) = Scores::open(&folder);
+        if let Err(e) = read {
+            self.host.log(LOG_WARNING, &format!("The scores could not be read: {e}"));
+        }
+        self.scores = scores;
     }
 
     /// The microphone and the sound: only while a song is on the screen.
@@ -549,7 +581,7 @@ impl Karaoke {
         self.stop.store(true, Ordering::Relaxed);
         self.perform(false);
         (self.choosing, self.resting, self.chosen, self.waits) = (false, false, None, None);
-        (self.setup, self.seeking, self.found) = (false, None, None);
+        (self.setup, self.seeking, self.found, self.looked_at) = (false, None, None, None);
         *lock(&self.shared.song) = (String::new(), Ready::No);
         lock(&self.shared.sung).clear();
     }
@@ -663,10 +695,17 @@ impl Karaoke {
                 let ended = ended && !self.anew;
                 self.judge(&song, now, ended);
                 if ended && !self.finished && !song.melody.notes.is_empty() {
-                    self.finished = true;
+                    self.over(&song, f64::MAX);
                 }
                 if self.finished {
-                    p.result(&self.judged, &self.title, &self.artist);
+                    let mut beside = Beside::default();
+                    if self.kept {
+                        beside = look::compared(self.ja, &self.scores.of(&self.entry()));
+                    }
+                    if self.unsaved {
+                        (beside.now, beside.better) = (self.t(T::NotKept).to_string(), false);
+                    }
+                    p.result(&self.judged, &self.title, &self.artist, &beside);
                     if self.judged.total <= 0.0 {
                         p.message(height * 0.549, self.t(T::NotHeard));
                     }
@@ -680,7 +719,8 @@ impl Karaoke {
         // (the score has its own button to choose another song)
         p.top(!self.finished, name, self.full);
         if self.finished {
-            p.after(self.follow);
+            p.after(self.follow, !self.scores.of(&self.entry()).is_empty());
+            self.look(&mut p);
         } else if steers {
             p.steering(&Steering {
                 playing,
@@ -704,6 +744,35 @@ impl Karaoke {
             }
         }
         self.show(p, if self.finished { 0.5 } else { 0.3 }, true, vec![])
+    }
+
+    /// The panel with a song's scores, if it is open.
+    fn look(&self, p: &mut Paint) {
+        if let Some(song) = &self.looked_at {
+            p.scores(song, &self.scores.of(song));
+        }
+    }
+
+    /// The song on the screen.
+    fn entry(&self) -> Entry {
+        Entry { path: lock(&self.shared.song).0.clone(), title: self.title.clone(), artist: self.artist.clone(), duration: self.duration }
+    }
+
+    /// The song is over, or was ended at this second: its result is shown, and kept.
+    fn over(&mut self, song: &Song, at: f64) {
+        (self.finished, self.waits) = (true, None);
+        // (the player may tell the end once more before it goes on to the next song)
+        if std::mem::replace(&mut self.counted, true) || self.judged.total <= 0.0 {
+            return;
+        }
+        let whole = song.melody.sung(0.0, at) >= WHOLE * song.melody.sung(0.0, f64::MAX);
+        let key = self.shared.key.load(Ordering::Relaxed);
+        let score = Score::new(self.entry(), &self.judged, key, (!whole).then_some(at));
+        self.kept = true;
+        if let Err(e) = self.scores.add(score, &self.judged) {
+            self.host.log(LOG_WARNING, &format!("A score could not be saved: {e}"));
+            self.unsaved = true;
+        }
     }
 
     /// The whole screen: the picture, without a bar of the player's.
@@ -737,8 +806,9 @@ impl Karaoke {
         if let Some(found) = m.get("songs") {
             self.found = Some(Found::read(found));
         }
-        p.choice(&grid, &self.query, self.found.as_ref(), waiting.as_ref().map(|(e, key, name)| (e, *key, *name)));
+        p.choice(&grid, &self.query, self.found.as_ref(), waiting.as_ref().map(|(e, key, name)| (e, *key, *name)), &|e| self.scores.of(e));
         p.top(false, None, self.full);
+        self.look(&mut p);
         let scrolled = m.get("scroll").and_then(|s| s.get(&look::list_key(&self.query))).and_then(Value::as_f64).unwrap_or(0.0);
         let (from, count) = grid.wanted(scrolled);
         let find = obj(vec![("query", self.query.as_str().into()), ("from", (from as f64).into()), ("count", (count as f64).into())]);
@@ -910,6 +980,11 @@ impl Karaoke {
                 }
             }
             "finish" => self.finish(),
+            "scores" => self.looked_at = Some(self.entry()),
+            "scores-close" | "scores-away" => self.looked_at = None,
+            k if k.starts_with("scores:") => {
+                self.looked_at = self.found.as_ref().and_then(|f| f.list.iter().find(|e| e.scores_key() == k)).cloned();
+            }
             k if k.starts_with("song:") => {
                 let song = self.found.as_ref().and_then(|f| f.list.iter().find(|e| e.key() == k)).cloned();
                 if let Some(song) = song {
@@ -947,7 +1022,7 @@ impl Karaoke {
             let at = lock(&self.shared.clock).at;
             self.judged_at = None;
             self.judge(&song, at, false);
-            (self.finished, self.waits) = (true, None);
+            self.over(&song, at);
         }
     }
 
@@ -1035,6 +1110,7 @@ impl Addon for Karaoke {
                 self.ja = m.str_of("language") == "ja";
                 self.settings = Settings::read(m.get("settings"));
                 self.apply();
+                self.remember();
                 // (the sound goes by untouched, and bit-perfect, until the screen opens)
                 self.ask("sound_active", vec![("active", false.into())]);
                 None
@@ -1355,6 +1431,95 @@ mod tests {
         k.waits = Some(Instant::now());
         assert_eq!(press(&mut k, "back"), [""; 0]);
         assert!(k.waits.is_some_and(|w| w > Instant::now()));
+    }
+
+    /// A song with four notes of a second each, from the second 5 on, and somebody who sings them
+    /// all.
+    fn sung_well() -> (Song, Vec<Sung>) {
+        let notes: Vec<_> = (0..4).map(|i| melody::Note { start: 5.0 + i as f64, end: 5.9 + i as f64, semitone: 60 + i, sure: 1.0 }).collect();
+        let sung = (0..900).map(|i| i as f64 * 0.01).map(|at| Sung { at, pitch: (at >= 5.0).then(|| 60.0 + (at - 5.0).floor() as f32), other: None, level: -20.0 }).collect();
+        (Song { mask: Mask::flat(4, 0), melody: Melody { notes, step: 0.0116, level: vec![-20.0; 900], ..Melody::default() }, lines: vec![], pages: vec![] }, sung)
+    }
+
+    #[test]
+    fn every_song_that_is_finished_keeps_its_score_once() {
+        let folder = std::env::temp_dir().join(format!("ump-karaoke-finished-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&folder);
+        let mut k = Karaoke::new(unsafe { Host::from_raw(std::ptr::null()) });
+        k.scores = Scores::open(&folder).0;
+        let (song, sung) = sung_well();
+        *lock(&k.shared.song) = ("/m/a.flac".into(), Ready::Yes(Arc::new(song)));
+        (k.open, k.on, k.begun, k.title, k.artist) = (true, true, true, "A".into(), "B".into());
+        let frame = |k: &mut Karaoke, state: &str, at: f64, ended: bool| {
+            let m = parse(&format!(r#"{{"event": "frame", "state": "{state}", "position": {at}, "duration": 10, "ended": {ended}, "song": {{"path": "/m/a.flac"}}}}"#)).unwrap();
+            k.stage(&m).to_string()
+        };
+        let press = |k: &mut Karaoke, key: &str| k.input(&parse(&format!(r#"{{"key": "{key}", "value": true}}"#)).unwrap());
+        let kept = |k: &Karaoke| k.scores.of(&k.entry()).iter().map(|s| (s.points, s.until, s.key)).collect::<Vec<_>>();
+        // sung to its end
+        *lock(&k.shared.sung) = sung.clone();
+        frame(&mut k, "playing", 9.0, false);
+        assert_eq!(kept(&k), []);
+        let shown = frame(&mut k, "stopped", 10.0, true);
+        assert!(shown.contains("Your first score for this song") && shown.contains(r#""scores""#), "{shown}");
+        let first = kept(&k);
+        assert!(first.len() == 1 && first[0].0 > 60.0 && first[0].1.is_none(), "{first:?}");
+        // the player tells the end again before the next song: no other score
+        press(&mut k, "next");
+        frame(&mut k, "stopped", 10.0, true);
+        assert_eq!(kept(&k), first);
+        // sung again, in another key, and ended after half of it
+        press(&mut k, "again");
+        frame(&mut k, "playing", 6.0, false);
+        k.shared.key.store(-3, Ordering::Relaxed);
+        *lock(&k.shared.sung) = sung;
+        frame(&mut k, "playing", 7.2, false);
+        press(&mut k, "finish");
+        assert_eq!(kept(&k).len(), 2);
+        assert_eq!((kept(&k)[1].1, kept(&k)[1].2), (Some(7.2), -3));
+        assert!(frame(&mut k, "paused", 7.2, false).contains("Ended at 0:07"));
+        // nothing was heard: there is nothing to keep
+        press(&mut k, "again");
+        frame(&mut k, "playing", 6.0, false);
+        frame(&mut k, "stopped", 10.0, true);
+        assert!(k.finished && kept(&k).len() == 2);
+        // the panel with all of them opens and closes
+        let open = |k: &mut Karaoke| frame(k, "stopped", 10.0, true).contains(r#"-list""#);
+        assert!(!open(&mut k));
+        press(&mut k, "scores");
+        assert!(open(&mut k));
+        press(&mut k, "scores-close");
+        assert!(!open(&mut k));
+        // they are there when the player starts again
+        assert_eq!(Scores::open(&folder).0.of(&k.entry()).len(), 2);
+        // a folder that cannot be written to
+        std::fs::remove_dir_all(&folder).unwrap();
+        std::fs::write(&folder, "").unwrap();
+        press(&mut k, "again");
+        frame(&mut k, "playing", 6.0, false);
+        let (_, sung) = sung_well();
+        *lock(&k.shared.sung) = sung;
+        assert!(frame(&mut k, "stopped", 10.0, true).contains("could not be saved"));
+        std::fs::remove_file(&folder).unwrap();
+    }
+
+    #[test]
+    fn the_list_of_songs_opens_the_scores_of_one() {
+        let mut k = Karaoke::new(unsafe { Host::from_raw(std::ptr::null()) });
+        let of = |path: &str, title: &str| Entry { path: path.into(), title: title.into(), artist: "B".into(), duration: 200.0 };
+        let (a, b) = (of("/m/a.flac", "A"), of("/m/b.flac", "B"));
+        k.scores.add(Score { song: a.clone(), when: 1, points: 91.5, ..Score::default() }, &Judged::default()).unwrap();
+        let frame = |k: &mut Karaoke| {
+            let list = [&a, &b].map(|e| format!(r#"{{"path": "{}", "title": "{}", "artist": "B", "duration": 200}}"#, e.path, e.title)).join(", ");
+            k.stage(&parse(&format!(r#"{{"event": "frame", "state": "stopped", "songs": {{"from": 0, "total": 2, "list": [{list}]}}}}"#)).unwrap()).to_string()
+        };
+        let press = |k: &mut Karaoke, key: &str| k.input(&parse(&format!(r#"{{"key": "{key}", "value": true}}"#)).unwrap());
+        let shown = frame(&mut k);
+        assert!(shown.contains("Best 91.500") && shown.contains(&a.scores_key()) && !shown.contains(&b.scores_key()), "{shown}");
+        press(&mut k, &a.scores_key());
+        assert!(k.choosing && k.looked_at == Some(a.clone()) && frame(&mut k).contains(r#"-list""#));
+        press(&mut k, "scores-away");
+        assert!(k.looked_at.is_none() && !frame(&mut k).contains(r#"-list""#));
     }
 
     /// Sing again on the score: the player still tells the song's end until it plays again.

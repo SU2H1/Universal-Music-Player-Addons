@@ -1,7 +1,7 @@
 [package]
 name = "ump-addon-karaoke"
 description = "Karaoke, an add-on for Universal Music Player: takes the singer out of a song, shows its lyrics and notes, and scores your singing."
-version = "1.6.3"
+version = "1.7.0"
 edition.workspace = true
 license.workspace = true
 repository.workspace = true
@@ -25,3 +25,5 @@ matrixmultiply = "0.3"
 flate2 = "1"
 # the microphone, and hearing yourself (Apache-2.0)
 cpal = "0.18.2"
+# the day and the hour of a score (MIT/Apache)
+chrono = { version = "0.4", default-features = false, features = ["clock"] }

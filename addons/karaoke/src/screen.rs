@@ -31,6 +31,16 @@ pub fn s(v: &str) -> Value {
     Value::Str(v.to_string())
 }
 
+/// What a result says about the song's other scores.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Beside {
+    /// how it compares with them, and whether it is the best one
+    pub now: String,
+    pub better: bool,
+    /// the best one and the last one before it
+    pub before: String,
+}
+
 /// The shapes of one picture.
 pub struct Paint {
     pub shapes: Vec<Value>,
@@ -324,7 +334,8 @@ impl Paint {
         }
     }
 
-    pub fn result(&mut self, judged: &Judged, title: &str, artist: &str) {
+    /// The result; `beside`: what it is next to the song's other scores (`look::compared()`).
+    pub fn result(&mut self, judged: &Judged, title: &str, artist: &str, beside: &Beside) {
         let (w, h) = (self.w, self.h);
         self.rect((w * 0.06, h * 0.05, w * 0.88, h * 0.84), 16.0, "#0b1020d8");
         self.text(w * 0.5, h * 0.105, h * 0.036, "center", SOFT, &if artist.is_empty() { title.to_string() } else { format!("{title} — {artist}") });
@@ -334,6 +345,9 @@ impl Paint {
         self.text(w * 0.30, h * 0.37, h * 0.2, "right", GOOD, &format!("{whole:.0}"));
         self.text(w * 0.305, h * 0.405, h * 0.085, "left", GOOD, &format!("{:.3}", judged.total - whole)[1..]);
         self.text(w * 0.415, h * 0.415, h * 0.038, "left", WHITE, self.t(T::Points));
+        let (one, two) = (h * 0.495, h * 0.545);
+        self.text_in(w * 0.29, one, w * 0.4, h * 0.034, "center", if beside.better { GOOD } else { WHITE }, &beside.now);
+        self.text_in(w * 0.29, if beside.now.is_empty() { one } else { two }, w * 0.4, h * 0.028, "center", SOFT, &beside.before);
         // its parts
         let parts = [(T::Pitch, judged.pitch), (T::Timing, judged.timing), (T::Steady, judged.steady), (T::Expression, judged.expression), (T::Technique, judged.technique)];
         for (i, (name, v)) in parts.iter().enumerate() {
