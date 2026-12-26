@@ -1,5 +1,16 @@
 # Karaoke
 
+## 1.8.0
+
+**A song's own music video plays while you sing.** Give the song a video in the player (a right-click on the video button of Now Playing), and Karaoke shows it without its sound. It goes along with the song, also after a jump or a pause, and begins again when it is shorter than the song.
+
+- A video file from your computer fills the whole screen behind the notes and the lyrics.
+- A video from YouTube or another page gets a large place between the notes and the lyrics, because YouTube does not allow anything to be drawn over its videos. The notes, the counters and the lyrics move together to make room for it. This works on Windows and on a Mac.
+
+A song without a video of its own looks as before, also with the background that you chose for all songs.
+
+It needs Universal Music Player 2.50.0 or later, and 2.57.0 or later for the videos.
+
 ## 1.7.0
 
 **Your scores are kept.** The score of every song you finish is saved on this computer, from this version on.

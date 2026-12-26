@@ -56,6 +56,83 @@ pub struct Paint {
 /// A rectangle: left, top, width, height.
 pub type Area = (f64, f64, f64, f64);
 
+/// How the parts of the picture lie while a song is sung.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Plan {
+    /// the pitch bar
+    bar: Area,
+    /// the song's own video, on which nothing may lie (None: it has none, or there is no room)
+    pub video: Option<Area>,
+    /// the middle of the two lines of lyrics, and the size of their letters
+    lines: [f64; 2],
+    letters: f64,
+    /// the song's name and its artist before the first line
+    title: [f64; 2],
+    /// a sentence about the microphone: its middle and its height
+    hint: (f64, f64),
+    /// a sentence where the lyrics would be
+    pub words: f64,
+    /// the seconds before a song that begins with singing
+    count: f64,
+}
+
+/// A video is never lower than this (YouTube allows no player below 200 points).
+const LEAST: f64 = 200.0;
+
+impl Plan {
+    /// For a screen of `w` by `h`. `video`: the song has one to show, which then stands between
+    /// the notes and the lyrics; `hint`: there is something to say about the microphone; `below`:
+    /// what a button takes of the lower edge.
+    pub fn new(w: f64, h: f64, video: bool, hint: bool, below: f64) -> Plan {
+        let size = saying(h);
+        let plain = Plan {
+            bar: (w * 0.03, h * 0.045, w * 0.94, h * 0.27),
+            video: None,
+            lines: [h * 0.60, h * 0.80],
+            letters: h * 0.088,
+            title: [h * 0.62, h * 0.72],
+            hint: (h * 0.46, size * 2.8),
+            words: h * 0.7,
+            count: h * 0.475,
+        };
+        if !video {
+            return plain;
+        }
+        let gap = h * 0.02;
+        let bar = (w * 0.03, h * 0.012, w * 0.94, h * 0.215);
+        // (a line is a little more than its letters: there are readings above them)
+        let letters = h * 0.066;
+        let low = h - below.max(h * 0.015) - letters * 0.5;
+        let lines = [low - letters * 1.75, low];
+        let words = lines[0] - letters * 1.15;
+        let top = bar.1 + bar.3 + gap;
+        let said = if hint { size * 1.9 } else { 0.0 };
+        let room = words - gap - top - if hint { said + gap * 0.6 } else { 0.0 };
+        // the counters stand at both sides of it
+        let beside = (w * 0.13).max(110.0);
+        let wide = (room * 16.0 / 9.0).min(bar.2 - 2.0 * (beside + gap));
+        let tall = wide * 9.0 / 16.0;
+        if tall < LEAST {
+            return plain;
+        }
+        Plan {
+            bar,
+            video: Some(((w - wide) / 2.0, top + (room - tall) / 2.0, wide, tall)),
+            lines,
+            letters,
+            title: [words + h * 0.035, words + h * 0.09],
+            hint: (words - gap - said / 2.0, said),
+            words: words + h * 0.05,
+            count: bar.1 + bar.3 / 2.0,
+        }
+    }
+}
+
+/// The size of a sentence on a screen this high.
+fn saying(h: f64) -> f64 {
+    (h * 0.034).clamp(13.0, 26.0)
+}
+
 impl Paint {
     pub fn new(w: f64, h: f64, ja: bool) -> Paint {
         let full = (w.max(200.0), h.max(150.0));
@@ -126,23 +203,43 @@ impl Paint {
 
     /// A sentence in the middle of the screen, on a panel.
     pub fn message(&mut self, y: f64, words: &str) {
-        let size = (self.h * 0.034).clamp(13.0, 26.0);
-        self.rect((self.w * 0.12, y - size * 1.4, self.w * 0.76, size * 2.8), size * 0.6, PANEL);
-        self.text(self.w * 0.5, y, size, "center", WHITE, words);
+        self.sentence((y, saying(self.h) * 2.8), words);
+    }
+
+    fn sentence(&mut self, (y, tall): (f64, f64), words: &str) {
+        let size = saying(self.h);
+        self.rect((self.w * 0.12, y - tall / 2.0, self.w * 0.76, tall), size * 0.6, PANEL);
+        self.text_in(self.w * 0.5, y, self.w * 0.74, size, "center", WHITE, words);
+    }
+
+    /// What there is to say about the microphone.
+    pub fn hint(&mut self, plan: &Plan, words: &str) {
+        self.sentence(plan.hint, words);
     }
 
     /// The seconds until a song begins that begins with singing.
-    pub fn count(&mut self, seconds: usize) {
-        let (r, y) = (self.h * 0.055, self.h * 0.475);
+    pub fn count(&mut self, plan: &Plan, seconds: usize) {
+        let (r, y) = (self.h * 0.055, plan.count);
         self.rect((self.w * 0.5 - r, y - r, r * 2.0, r * 2.0), r, PANEL);
         self.text(self.w * 0.5, y, r * 1.3, "center", GOOD, &seconds.to_string());
     }
 
     /// The song's name before the first line.
-    pub fn title(&mut self, title: &str, artist: &str) {
-        let (w, h) = (self.w, self.h);
-        self.text(w * 0.5, h * 0.62, h * 0.085, "center", WHITE, title);
-        self.text(w * 0.5, h * 0.72, h * 0.045, "center", SOFT, artist);
+    pub fn title(&mut self, plan: &Plan, title: &str, artist: &str) {
+        let (w, size) = (self.w, plan.title[1] - plan.title[0]);
+        self.text(w * 0.5, plan.title[0], size * 0.85, "center", WHITE, title);
+        self.text(w * 0.5, plan.title[1], size * 0.45, "center", SOFT, artist);
+    }
+
+    /// The place of the song's own video, with its cover in it until the video is there (`shown`:
+    /// the player may put it there now). It is a page of the system, which lies over every shape.
+    pub fn video(&mut self, (x, y, w, h): Area, song: &str, shown: bool) {
+        self.rect((x, y, w, h), 0.0, "#000000");
+        let y = self.top + y;
+        self.cover((x + (w - h) / 2.0, y, h), 0.0, song);
+        if shown {
+            self.shapes.push(obj(vec![("kind", s("video")), ("x", num(x)), ("y", num(y)), ("w", num(w)), ("h", num(h))]));
+        }
     }
 
     fn icon(&mut self, t: Technique, (x, y, w, h): Area, color: &str) {
@@ -157,10 +254,10 @@ impl Paint {
     }
 
     /// The pitch bar: `page` as `pages()` gives them.
-    pub fn bar(&mut self, melody: &Melody, page: (f64, f64), judged: &Judged, sung: &[Sung], late: f64, now: f64) {
-        let area = (self.w * 0.03, self.h * 0.045, self.w * 0.94, self.h * 0.27);
-        let (x, y, w, h) = area;
-        self.rect(area, 10.0, PANEL);
+    #[allow(clippy::too_many_arguments)]
+    pub fn bar(&mut self, plan: &Plan, melody: &Melody, page: (f64, f64), judged: &Judged, sung: &[Sung], late: f64, now: f64) {
+        let (x, y, w, h) = plan.bar;
+        self.rect(plan.bar, 10.0, PANEL);
         let notes: Vec<(usize, &Note)> = melody.notes.iter().enumerate().filter(|(_, n)| n.end > page.0 && n.start < page.1).collect();
         // the notes' heights with room above and below, at least an octave and a half
         let low = notes.iter().map(|n| n.1.semitone).min().unwrap_or(60);
@@ -252,29 +349,46 @@ impl Paint {
         }
     }
 
-    /// The row under the pitch bar: the sections, the techniques' counts and the expression.
-    pub fn counts(&mut self, judged: &Judged, notes: &[Note], now: f64) {
+    /// The techniques' counts, the sections and the expression: in a row under the pitch bar, or
+    /// at the sides of the song's video.
+    pub fn counts(&mut self, plan: &Plan, judged: &Judged, notes: &[Note], now: f64) {
         let (w, h) = (self.w, self.h);
-        let (y, tall) = (h * 0.332, h * 0.078);
-        let size = (tall * 0.34).clamp(10.0, 24.0);
+        let row = h * 0.078;
+        let size = (row * 0.34).clamp(10.0, 24.0);
+        let places: [Area; 6] = match plan.video {
+            None => {
+                let (y, each) = (h * 0.332, w * 0.135);
+                let of = |i: usize| (w * 0.03 + i as f64 * (each + w * 0.008), y, each, row);
+                [of(0), of(1), of(2), of(3), (w * 0.61, y, w * 0.17, row), (w * 0.79, y, w * 0.18, row)]
+            }
+            Some((x, y, _, tall)) => {
+                let (left, gap) = (w * 0.03, h * 0.014);
+                let each = x - left - h * 0.02;
+                let one = (tall - 3.0 * gap) / 4.0;
+                let of = |i: usize| (left, y + i as f64 * (one + gap), each, one);
+                let right = w - left - each;
+                [of(0), of(1), of(2), of(3), (right, y, each, 2.0 * one + gap), (right, y + 2.0 * (one + gap), each, 2.0 * one + gap)]
+            }
+        };
         let names = [T::Scoop, T::Kobushi, T::Fall, T::Vibrato];
-        let each = w * 0.135;
-        for (i, (t, name)) in TECHNIQUES.iter().zip(names).enumerate() {
-            let x = w * 0.03 + i as f64 * (each + w * 0.008);
+        for ((t, name), (x, y, each, tall)) in TECHNIQUES.iter().zip(names).zip(places) {
             self.rect((x, y, each, tall), 8.0, PANEL);
-            self.icon(*t, (x + each * 0.06, y + tall * 0.3, each * 0.17, tall * 0.4), "#ffb3e6");
-            self.text_in(x + each * 0.29, y + tall * 0.5, each * 0.47, size * 0.92, "left", SOFT, self.t(name));
-            self.text(x + each * 0.95, y + tall * 0.5, size * 1.5, "right", WHITE, &judged.count(*t).to_string());
+            let pad = (each * 0.06).min(size);
+            let (wide, high) = ((each * 0.17).min(size * 2.2), (tall * 0.4).min(size * 1.4));
+            self.icon(*t, (x + pad, y + (tall - high) / 2.0, wide, high), "#ffb3e6");
+            let left = 2.0 * pad + wide;
+            self.text_in(x + left, y + tall * 0.5, each * 0.76 - left, size * 0.92, "left", SOFT, self.t(name));
+            self.text(x + each - pad * 0.85, y + tall * 0.5, size * 1.5, "right", WHITE, &judged.count(*t).to_string());
         }
         // the sections
-        let x = w * 0.61;
-        let wide = w * 0.17;
-        self.rect((x, y, wide, tall), 8.0, PANEL);
-        self.text(x + wide * 0.5, y + tall * 0.24, size * 0.72, "center", SOFT, self.t(T::Sections));
+        let (x, y, wide, tall) = places[4];
+        self.rect(places[4], 8.0, PANEL);
+        let head = (tall * 0.44).min(size * 1.9);
+        self.text(x + wide * 0.5, y + head * 0.55, (head * 0.55).min(size), "center", SOFT, self.t(T::Sections));
         let current = section(notes, now);
         let cell = wide * 0.94 / SECTIONS as f64;
         for i in 0..SECTIONS {
-            let r = (x + wide * 0.03 + i as f64 * cell + 1.5, y + tall * 0.44, cell - 3.0, tall * 0.46);
+            let r = (x + wide * 0.03 + i as f64 * cell + 1.5, y + head, cell - 3.0, tall - head - (tall * 0.1).min(size * 0.6));
             let done = judged.sections[i];
             if i == current {
                 self.rect(r, 4.0, GOOD);
@@ -288,10 +402,10 @@ impl Paint {
             self.text(r.0 + r.2 / 2.0, r.1 + r.3 / 2.0, size * 0.85, "center", if i == current { "#1a1a1a" } else { WHITE }, &(i + 1).to_string());
         }
         // the expression
-        let x = w * 0.79;
-        let wide = w * 0.18;
-        self.rect((x, y, wide, tall), 8.0, PANEL);
-        self.text(x + wide * 0.06, y + tall * 0.27, size * 0.85, "left", SOFT, self.t(T::Expression));
+        let (x, y, wide, tall) = places[5];
+        self.rect(places[5], 8.0, PANEL);
+        let head = (tall * 0.54).min(size * 2.1);
+        self.text(x + wide * 0.06, y + head * 0.5, size * 0.85, "left", SOFT, self.t(T::Expression));
         let cells = 12;
         let lit = (judged.expression * cells as f32).round() as usize;
         let cell = wide * 0.88 / cells as f64;
@@ -302,12 +416,12 @@ impl Paint {
                 4..=8 => "#7dff9b",
                 _ => GOOD,
             };
-            self.rect((x + wide * 0.06 + i as f64 * cell, y + tall * 0.54, cell - 2.0, tall * 0.28), 2.0, color);
+            self.rect((x + wide * 0.06 + i as f64 * cell, y + head, cell - 2.0, (tall - head) * 0.61), 2.0, color);
         }
     }
 
     /// The two lines to sing: the first on the left, the second on the right.
-    pub fn lyrics(&mut self, lines: &[Line], now: f64) {
+    pub fn lyrics(&mut self, plan: &Plan, lines: &[Line], now: f64) {
         for (i, side) in shown(lines, now) {
             let l = &lines[i];
             let runs = l
@@ -318,13 +432,12 @@ impl Paint {
                     obj(vec![("text", s(&p.text)), ("ruby", s(&p.ruby)), ("fill", num(f))])
                 })
                 .collect();
-            let y = if side == 0 { self.h * 0.60 } else { self.h * 0.80 };
             self.shapes.push(obj(vec![
                 ("kind", s("lyric")),
                 ("x", num(if side == 0 { self.w * 0.06 } else { self.w * 0.94 })),
-                ("y", num(self.top + y)),
+                ("y", num(self.top + plan.lines[side])),
                 ("w", num(self.w * 0.88)),
-                ("size", num(self.h * 0.088)),
+                ("size", num(plan.letters)),
                 ("align", s(if side == 0 { "left" } else { "right" })),
                 ("from", s(TO_SING)),
                 ("to", s(FILLED)),
@@ -509,6 +622,79 @@ mod tests {
         assert_eq!(at(36.0), [(3, 1), (4, 0)]);
         assert_eq!(at(44.0), [(4, 0)]);
         assert_eq!(at(50.0), []);
+    }
+
+    /// The part of the screen a shape is in: left, top, right, bottom.
+    fn part(v: &Value) -> Area {
+        let n = |k: &str| v.get(k).and_then(Value::as_f64).unwrap_or(0.0);
+        let (x, y, size) = (n("x"), n("y"), n("size"));
+        let from = |wide: f64| match v.str_of("align") {
+            "center" => x - wide / 2.0,
+            "right" => x - wide,
+            _ => x,
+        };
+        match v.str_of("kind") {
+            "circle" => (x - n("r"), y - n("r"), x + n("r"), y + n("r")),
+            "path" => {
+                let p: Vec<f64> = v.get("points").unwrap().as_array().iter().filter_map(Value::as_f64).collect();
+                let of = |k: usize| p.iter().skip(k).step_by(2).copied();
+                (of(0).fold(f64::MAX, f64::min), of(1).fold(f64::MAX, f64::min), of(0).fold(0.0, f64::max), of(1).fold(0.0, f64::max))
+            }
+            "text" => {
+                let wide = (v.str_of("text").chars().map(|c| if c.is_ascii() { 0.55 } else { 1.0 }).sum::<f64>() * size).min(n("w"));
+                (from(wide), y - size * 0.6, from(wide) + wide, y + size * 0.6)
+            }
+            // (with the readings above it)
+            "lyric" => (from(n("w")), y - size * 1.05, from(n("w")) + n("w"), y + size * 0.65),
+            _ => (x, y, x + n("w"), y + n("h")),
+        }
+    }
+
+    #[test]
+    fn nothing_lies_over_a_video_from_a_page() {
+        let notes: Vec<Note> = (0..24).map(|i| Note { start: 10.0 + i as f64 * 0.5, end: 10.4 + i as f64 * 0.5, semitone: 50 + i, sure: 1.0 }).collect();
+        let m = Melody { notes, step: 0.0116, ..Default::default() };
+        let l = [line(10.0, 12.0), line(12.5, 15.0)];
+        let sung: Vec<Sung> = (0..200).map(|i| Sung { at: 10.0 + i as f64 * 0.05, pitch: Some(48.0 + (i % 40) as f32), other: None, level: -20.0 }).collect();
+        for (w, h) in [(980.0, 620.0), (1024.0, 700.0), (1280.0, 800.0), (1100.0, 1000.0), (1920.0, 1080.0), (2560.0, 1080.0), (3840.0, 2160.0)] {
+            for (said, natural, ja) in [(false, false, false), (true, false, true), (false, true, true), (true, true, false)] {
+                let mut p = Paint::new(w, h, ja);
+                let (top, height) = crate::look::middle(w, h);
+                p.within(top, height);
+                let plan = Plan::new(p.w, p.h, true, said, crate::look::over_the_bar((w, h), natural));
+                let Some(area) = plan.video else {
+                    assert!(h < 650.0 && said && natural, "there is room at {w} x {h}");
+                    assert_eq!(plan, Plan::new(p.w, p.h, false, said, 0.0));
+                    continue;
+                };
+                assert!((area.2 / area.3 - 16.0 / 9.0).abs() < 0.001 && area.3 >= LEAST, "{area:?}");
+                // everything that is there while a song is sung, and the title before it
+                p.video(area, "/a.flac", true);
+                let n = p.shapes.len();
+                assert_eq!(p.shapes[n - 1].str_of("kind"), "video");
+                p.bar(&plan, &m, (9.6, 20.0), &Judged::default(), &sung, 0.1, 15.0);
+                p.counts(&plan, &Judged::default(), &m.notes, 12.0);
+                p.lyrics(&plan, &l, 11.0);
+                p.title(&plan, "A song with quite a long name", "Somebody");
+                p.count(&plan, 3);
+                if said {
+                    p.hint(&plan, p.t(T::MicFailed));
+                }
+                p.top(true, Some(("A", "B")), false);
+                p.steering(&crate::look::Steering { playing: true, at: 3.0, duration: 200.0, seeking: None, key: -2, keys: 6, vocals: if natural { 100.0 } else { 0.0 }, natural });
+                p.skipping();
+                let (x, y, w1, h1) = area;
+                let video = (x, top + y, x + w1, top + y + h1);
+                for v in &p.shapes[n..] {
+                    let a = part(v);
+                    assert!(a.2 <= video.0 + 0.1 || a.0 >= video.2 - 0.1 || a.3 <= video.1 + 0.1 || a.1 >= video.3 - 0.1, "{w} x {h}, {said} {natural}: {v:?} over {video:?}");
+                }
+                // the lyrics stay clear of the notes, of what is said and of the switch
+                let lyrics = p.shapes.iter().filter(|v| v.str_of("kind") == "lyric").map(part).collect::<Vec<_>>();
+                assert!(lyrics[0].1 >= top + plan.hint.0 + plan.hint.1 / 2.0 && lyrics[0].3 <= lyrics[1].1 + plan.letters * 0.1, "{lyrics:?}");
+                assert!(lyrics[1].3 <= top + height - if natural { 40.0 * crate::look::unit(w, h) } else { 0.0 }, "{lyrics:?}");
+            }
+        }
     }
 
     #[test]

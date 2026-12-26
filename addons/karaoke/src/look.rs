@@ -110,6 +110,15 @@ pub fn middle(w: f64, h: f64) -> (f64, f64) {
     (TOP * u, h - (TOP + BOTTOM) * u)
 }
 
+/// The height of the switch over the bar at the bottom, with the gap below it.
+const OVER: f64 = 36.0;
+const OVER_GAP: f64 = 8.0;
+
+/// How much of the lower edge of `middle()` it takes while it is there.
+pub fn over_the_bar((w, h): (f64, f64), there: bool) -> f64 {
+    if there { (OVER + 2.0 * OVER_GAP) * unit(w, h) } else { 0.0 }
+}
+
 /// A minute and seconds.
 fn clock(second: f64) -> String {
     let t = second.max(0.0).round() as u64;
@@ -223,7 +232,7 @@ impl Paint {
         ]));
     }
 
-    fn cover(&mut self, (x, y, w): (f64, f64, f64), round: f64, song: &str) {
+    pub fn cover(&mut self, (x, y, w): (f64, f64, f64), round: f64, song: &str) {
         self.shapes.push(obj(vec![("kind", s("cover")), ("x", num(x)), ("y", num(y)), ("w", num(w)), ("h", num(w)), ("round", num(round)), ("song", s(song))]));
     }
 
@@ -466,8 +475,8 @@ impl Paint {
         self.switch((x + 148.0 * u, half), u, on);
         // (over the key, and only while there is a voice in another key)
         if b.key != 0 && b.vocals > 0.0 {
-            let (wide, tall) = (244.0 * u, 36.0 * u);
-            let (x, y) = (mid + 254.0 * u, top - tall - 8.0 * u);
+            let (wide, tall) = (244.0 * u, OVER * u);
+            let (x, y) = (mid + 254.0 * u, top - tall - OVER_GAP * u);
             self.button("natural", (x, y, wide, tall), tall / 2.0, Some(if b.natural { "#1c4a80f0" } else { "#1b2136f0" }), self.t(T::NaturalHelp));
             self.text_in(x + 16.0 * u, y + tall / 2.0, wide - 74.0 * u, 15.0 * u, "left", WHITE, self.t(T::Natural));
             self.switch((x + wide - 50.0 * u, y + tall / 2.0), u, b.natural);

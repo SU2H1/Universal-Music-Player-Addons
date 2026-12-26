@@ -56,7 +56,7 @@ use net::Net;
 use readings::Dictionary;
 use score::{Judged, Sung};
 use scores::{Score, Scores};
-use screen::{Beside, Paint, Skip};
+use screen::{Beside, Paint, Plan, Skip};
 use separate::Mask;
 use sound::{Sound, Wish};
 use speech::Speech;
@@ -311,6 +311,27 @@ impl Settings {
     }
 }
 
+/// The song's own music video, as the player tells it with each picture (from 2.57 on).
+#[derive(Clone, Debug, Default, PartialEq)]
+enum Video {
+    #[default]
+    None,
+    /// from a page: the player shows it in a place of its own, and nothing may lie over it
+    Linked,
+    /// a file, which lies behind everything and goes along with the song
+    File(String),
+}
+
+impl Video {
+    fn read(m: &Value) -> Video {
+        match (m.str_of("video_file"), m.str_of("video")) {
+            ("", "ready" | "loading" | "shown") => Video::Linked,
+            ("", _) => Video::None,
+            (file, _) => Video::File(file.to_string()),
+        }
+    }
+}
+
 pub struct Karaoke {
     host: Host,
     ja: bool,
@@ -344,6 +365,8 @@ pub struct Karaoke {
     setup: bool,
     title: String,
     artist: String,
+    /// the video of the song on the screen
+    video: Video,
     /// stops the preparing of a song that is no longer asked for
     stop: Arc<AtomicBool>,
     /// the song was told to begin (once it is ready)
@@ -406,6 +429,7 @@ impl Karaoke {
             setup: false,
             title: String::new(),
             artist: String::new(),
+            video: Video::None,
             stop: Arc::default(),
             begun: false,
             waits: None,
@@ -633,6 +657,8 @@ impl Karaoke {
                 self.prepare(&Entry::read(song));
             }
         }
+        // (while another song is chosen, the player still tells of the one before)
+        self.video = if self.chosen.is_none() { Video::read(m) } else { Video::None };
         // time to get ready: the song rests at its beginning, and the seconds before it count
         let left = self.waits.map_or(0.0, |w| w.saturating_duration_since(Instant::now()).as_secs_f64());
         if self.waits.is_some() {
@@ -710,7 +736,7 @@ impl Karaoke {
                         p.message(height * 0.549, self.t(T::NotHeard));
                     }
                 } else {
-                    self.sing(&mut p, &song, if playing { now + SEEN } else { now }, height);
+                    self.sing(&mut p, &song, if playing { now + SEEN } else { now });
                     steers = true;
                 }
             }
@@ -743,7 +769,12 @@ impl Karaoke {
                 p.setup(&Setup { microphones: &microphones, microphone: &self.settings.microphone, outputs, myself: self.settings.myself, mute: self.mic.as_ref().is_some_and(|m| m.mute()), background: &self.settings.background });
             }
         }
-        self.show(p, if self.finished { 0.5 } else { 0.3 }, true, vec![])
+        // (while a song is prepared there is nothing to go along with)
+        let video = match &self.video {
+            Video::File(f) if steers || self.finished => Some(f.as_str()),
+            _ => None,
+        };
+        self.show(p, video, if self.finished { 0.5 } else { 0.3 }, true, vec![])
     }
 
     /// The panel with a song's scores, if it is open.
@@ -775,10 +806,12 @@ impl Karaoke {
         }
     }
 
-    /// The whole screen: the picture, without a bar of the player's.
-    fn show(&self, p: Paint, dim: f64, hold: bool, more: Vec<(&str, Value)>) -> Value {
-        let file = Some(self.settings.background.as_str()).filter(|f| !f.is_empty()).map_or(Value::Null, Value::from);
-        let mut stage = vec![("bar", false.into()), ("hold", hold.into()), ("background", obj(vec![("file", file), ("dim", dim.into())])), ("shapes", Value::Arr(p.shapes))];
+    /// The whole screen: the picture, without a bar of the player's. `video`: the file of the
+    /// song's own, which goes along with it (None: the background that was chosen for all songs).
+    fn show(&self, p: Paint, video: Option<&str>, dim: f64, hold: bool, more: Vec<(&str, Value)>) -> Value {
+        let file = video.or(Some(self.settings.background.as_str())).filter(|f| !f.is_empty()).map_or(Value::Null, Value::from);
+        let background = obj(vec![("file", file), ("follow", video.is_some().into()), ("dim", dim.into())]);
+        let mut stage = vec![("bar", false.into()), ("hold", hold.into()), ("background", background), ("shapes", Value::Arr(p.shapes))];
         stage.extend(more);
         obj(vec![("stage", obj(stage))])
     }
@@ -812,7 +845,7 @@ impl Karaoke {
         let scrolled = m.get("scroll").and_then(|s| s.get(&look::list_key(&self.query))).and_then(Value::as_f64).unwrap_or(0.0);
         let (from, count) = grid.wanted(scrolled);
         let find = obj(vec![("query", self.query.as_str().into()), ("from", (from as f64).into()), ("count", (count as f64).into())]);
-        self.show(p, 0.4, !alone, vec![("find", find)])
+        self.show(p, None, 0.4, !alone, vec![("find", find)])
     }
 
     /// The jump over the part without lyrics at this second of the song, if it is in one.
@@ -823,12 +856,8 @@ impl Karaoke {
         }
     }
 
-    fn sing(&self, p: &mut Paint, song: &Song, now: f64, h: f64) {
+    fn sing(&self, p: &mut Paint, song: &Song, now: f64) {
         let notes = &song.melody.notes;
-        if let Some(page) = screen::page(&song.pages, now) {
-            p.bar(&song.melody, page, &self.judged, &lock(&self.shared.sung), self.late, now);
-            p.counts(&self.judged, notes, now);
-        }
         let trouble = self.mic.as_ref().map_or(Trouble::Failed, Mic::trouble);
         let hint = match trouble {
             _ if notes.is_empty() => Some(T::NoNotes),
@@ -837,20 +866,34 @@ impl Karaoke {
             Trouble::Failed => Some(T::MicFailed),
             Trouble::None => None,
         };
+        let plan = Plan::new(p.w, p.h, self.video == Video::Linked, hint.is_some(), look::over_the_bar(p.full, self.natural_shown()));
+        if let Some(area) = plan.video {
+            // (a panel lies over everything: the video goes away for so long)
+            p.video(area, &lock(&self.shared.song).0, !self.setup);
+        }
+        if let Some(page) = screen::page(&song.pages, now) {
+            p.bar(&plan, &song.melody, page, &self.judged, &lock(&self.shared.sung), self.late, now);
+            p.counts(&plan, &self.judged, notes, now);
+        }
         // (a song that begins with singing is counted in)
         let until = song.first().filter(|f| *f < READY_S && now < *f).map(|f| (f - now).ceil());
         if let Some(t) = hint {
-            p.message(h * 0.46, self.t(t));
+            p.hint(&plan, self.t(t));
         } else if let Some(until) = until {
-            p.count(until as usize);
+            p.count(&plan, until as usize);
         }
         let first = song.lines.first().map_or(f64::MAX, |l| l.start);
         if song.lines.is_empty() {
-            p.message(h * 0.7, self.t(T::NoLyrics));
+            p.message(plan.words, self.t(T::NoLyrics));
         } else if now < first - 5.0 {
-            p.title(&self.title, &self.artist);
+            p.title(&plan, &self.title, &self.artist);
         }
-        p.lyrics(&song.lines, now);
+        p.lyrics(&plan, &song.lines, now);
+    }
+
+    /// The switch for the singer's own colour is on the screen: there is a voice in another key.
+    fn natural_shown(&self) -> bool {
+        self.settings.vocals > 0.0 && self.shared.key.load(Ordering::Relaxed) != 0
     }
 
     /// Judges what was sung so far, four times a second (`all`: the song is over).
@@ -1431,6 +1474,46 @@ mod tests {
         k.waits = Some(Instant::now());
         assert_eq!(press(&mut k, "back"), [""; 0]);
         assert!(k.waits.is_some_and(|w| w > Instant::now()));
+    }
+
+    #[test]
+    fn the_songs_own_video_goes_along_with_it() {
+        let mut k = Karaoke::new(unsafe { Host::from_raw(std::ptr::null()) });
+        let melody = Melody { notes: vec![melody::Note { start: 5.0, end: 6.0, semitone: 60, sure: 1.0 }], step: 0.0116, ..Melody::default() };
+        let song = Arc::new(Song { mask: Mask::flat(4, 0), melody, lines: vec![], pages: vec![] });
+        *lock(&k.shared.song) = ("/a.flac".into(), Ready::Yes(song.clone()));
+        (k.open, k.on, k.begun, k.settings.background) = (true, true, true, "/v/sea.mp4".into());
+        // the file behind the picture and whether it goes along; the places for a video from a page
+        let frame = |k: &mut Karaoke, video: &str| {
+            let m = parse(&format!(r#"{{"event": "frame", "width": 1280, "height": 800, "state": "playing", "position": 3, "duration": 40, "song": {{"path": "/a.flac"}}{video}}}"#)).unwrap();
+            let v = k.stage(&m);
+            let (back, shapes) = (v.get("stage").unwrap().get("background").unwrap(), v.get("stage").unwrap().get("shapes").unwrap().as_array());
+            let follow = back.get("follow").and_then(Value::as_bool).unwrap();
+            (back.str_of("file").to_string(), follow, shapes.iter().filter(|s| s.str_of("kind") == "video").count())
+        };
+        let (file, page) = (r#", "video": "none", "video_file": "/v/a.mkv""#, r#", "video": "ready""#);
+        let sea = |places: usize| ("/v/sea.mp4".to_string(), false, places);
+        for none in ["", r#", "video": "none""#, r#", "video": "failed""#] {
+            assert_eq!(frame(&mut k, none), sea(0), "{none}");
+        }
+        assert_eq!(frame(&mut k, file), ("/v/a.mkv".into(), true, 0));
+        assert_eq!(frame(&mut k, page), sea(1));
+        // a panel lies over everything, but not over a page of the system
+        k.setup = true;
+        assert_eq!((frame(&mut k, file), frame(&mut k, page)), (("/v/a.mkv".into(), true, 0), sea(0)));
+        k.setup = false;
+        // not on the list of songs, nor before another song has begun, or is prepared
+        k.choosing = true;
+        assert_eq!((frame(&mut k, file), frame(&mut k, page)), (sea(0), sea(0)));
+        (k.choosing, k.chosen) = (false, Some("/b.flac".into()));
+        assert_eq!((frame(&mut k, file), frame(&mut k, page)), (sea(0), sea(0)));
+        k.chosen = None;
+        lock(&k.shared.song).1 = Ready::Soon(0.5);
+        assert_eq!((frame(&mut k, file), frame(&mut k, page)), (sea(0), sea(0)));
+        // the score lies over the end of a file, and in the place of a page
+        lock(&k.shared.song).1 = Ready::Yes(song);
+        k.finished = true;
+        assert_eq!((frame(&mut k, file), frame(&mut k, page)), (("/v/a.mkv".into(), true, 0), sea(0)));
     }
 
     /// A song with four notes of a second each, from the second 5 on, and somebody who sings them
