@@ -827,7 +827,7 @@ dependencies = [
 
 [[package]]
 name = "ump-addon-karaoke"
-version = "1.6.2"
+version = "1.6.3"
 dependencies = [
  "cpal",
  "flate2",

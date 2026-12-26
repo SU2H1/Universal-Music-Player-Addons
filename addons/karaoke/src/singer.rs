@@ -3,6 +3,7 @@
 //! gets the odds that it is sung, from how loud the voice is against its usual loudness and
 //! against the whole song, and from what the network of `ear.rs` hears in both.
 
+use std::ops::Range;
 use std::sync::atomic::AtomicBool;
 
 use crate::ear::{self, Ear};
@@ -24,6 +25,14 @@ const CHANGE: f32 = 3.0;
 pub const IN_A_LINE: f32 = 1.5;
 /// ... and what a line adds that would have next to no notes otherwise.
 pub const IN_A_POOR_LINE: f32 = 4.5;
+/// What the beginning of a syllable adds, where the singer is heard least clearly, and for how
+/// long (seconds).
+pub const AT_A_SYLLABLE: f32 = 4.0;
+pub const SYLLABLE: f64 = 0.3;
+/// A note that counts less than this (`trust`) is seldom the singer: it is an echo, a choir or an
+/// instrument.  Where no syllable begins, it has to be clearer.
+pub const CLEAR: f32 = 0.3;
+pub const CLEAR_ALONE: f32 = 0.6;
 
 /// The whole song in one channel at the rate the network hears; `x` is stereo at `wave::RATE`.
 pub fn small(x: &[f32]) -> Vec<f32> {
@@ -160,6 +169,63 @@ pub fn odds(ear: Option<&Ear>, line: &Line, voice: &[f32], little: &[f32], song:
 
 fn weigh(clues: Clues) -> f32 {
     (clues.iter().zip(WEIGHTS).map(|(c, w)| c * w).sum::<f32>() + OTHERWISE).clamp(-MOST, MOST)
+}
+
+/// Brings the height back up where it drops an octave beside the same note.  When the tone at the
+/// lower height is not in `voice` at all, but only what would be its overtones, the network has
+/// heard the root of a chord that sounds with the held note.
+pub fn raise(line: &mut Line, voice: &[f32]) {
+    const N: usize = 2048;
+    /// how much weaker than its overtones such a tone is (dB); a sung one is hardly ever
+    const ABSENT: f32 = -50.0;
+    /// how long the note beside it is looked at, and how far from it that may be (s)
+    const BESIDE: f64 = 0.17;
+    let frames = |s: f64| (s / seconds(1, VOICE_RATE)) as usize;
+    // the stretches in which the height moves only little by little
+    let mut runs: Vec<Range<usize>> = vec![];
+    let mut last = None;
+    for (f, p) in line.pitch.iter().enumerate() {
+        match (*p, last) {
+            (Some(p), Some(q)) if f32::abs(p - q) < 1.0 => runs.last_mut().expect("begun by the frame before").end = f + 1,
+            (Some(_), _) => runs.push(f..f + 1),
+            _ => {}
+        }
+        last = *p;
+    }
+    runs.retain(|r| r.len() >= frames(0.05));
+    let middle = |mut values: Vec<f32>| {
+        let half = values.len() / 2;
+        *values.select_nth_unstable_by(half, f32::total_cmp).1
+    };
+    let height = |r: Range<usize>| middle(line.pitch[r].iter().flatten().copied().collect());
+    let mut fft = wave::Fft::new(N);
+    let window = wave::hann(N);
+    let (mut frame, mut bins) = (vec![0.0f32; N], vec![wave::C32::default(); N / 2 + 1]);
+    let mut level = |f: usize, height: f32| {
+        for (i, (v, w)) in frame.iter_mut().zip(&window).enumerate() {
+            *v = (f * STEP + i).checked_sub(N / 2).and_then(|at| voice.get(at)).copied().unwrap_or(0.0) * w;
+        }
+        fft.forward(&mut frame, &mut bins);
+        let first = 440.0 * 2f32.powf((height - 69.0) / 12.0) * N as f32 / VOICE_RATE as f32;
+        let power = |h: f32| {
+            let at = (first * h).round() as usize;
+            bins[at.saturating_sub(1).min(N / 2)..=(at + 1).min(N / 2)].iter().map(|c| c.norm_sqr()).fold(1e-9, f32::max)
+        };
+        10.0 * (power(1.0) / power(2.0).max(power(4.0)).max(power(6.0))).log10()
+    };
+    let mut higher = vec![];
+    for (i, r) in runs.iter().enumerate() {
+        let low = height(r.clone());
+        let same = |r: Range<usize>| (height(r) - low - 12.0).abs() < 1.2;
+        let before = i > 0 && r.start - runs[i - 1].end < frames(BESIDE) && same(runs[i - 1].end.saturating_sub(frames(BESIDE)).max(runs[i - 1].start)..runs[i - 1].end);
+        let after = runs.get(i + 1).is_some_and(|n| n.start - r.end < frames(BESIDE) && same(n.start..n.end.min(n.start + frames(BESIDE))));
+        if (before || after) && middle(r.clone().map(|f| level(f, line.pitch[f].unwrap_or(low))).collect()) < ABSENT {
+            higher.push(r.clone());
+        }
+    }
+    for p in higher.into_iter().flatten() {
+        line.pitch[p] = line.pitch[p].map(|h| h + 12.0);
+    }
 }
 
 /// How clear the tone of `voice` is in each frame of its line: the part of its sound that lies at
@@ -301,6 +367,33 @@ mod tests {
         let loud = |hz| db(energy(&tone(hz), 22_050, 256.0, 86)[40]);
         assert!((loud(700.0) + 3.0).abs() < 1.0, "{}", loud(700.0));
         assert!(loud(40.0) < -12.0, "{}", loud(40.0));
+    }
+
+    #[test]
+    fn a_note_heard_an_octave_too_low_is_raised() {
+        // sung at 220 Hz for a second and a half; from 0.5 to 1.0 the line has it an octave lower
+        let voice = |low: f64| -> Vec<f32> {
+            (0..2 * VOICE_RATE)
+                .map(|i| {
+                    let t = i as f64 / VOICE_RATE as f64;
+                    let of = |hz: f64| (std::f64::consts::TAU * hz * t).sin();
+                    let second = if (0.5..1.0).contains(&t) { low * of(110.0) } else { 0.0 };
+                    if t < 1.5 { (0.2 * of(220.0) + 0.1 * of(440.0) + 0.05 * of(660.0) + second) as f32 } else { 0.0 }
+                })
+                .collect()
+        };
+        let heights = |voice: &[f32], line: &dyn Fn(f64) -> Option<f32>| {
+            let mut l = Line { pitch: (0..frames(2.0)).map(|f| line(seconds(f, VOICE_RATE))).collect(), ..Default::default() };
+            raise(&mut l, voice);
+            [0.25, 0.75, 1.25].map(|t| l.pitch[frames(t)])
+        };
+        let line = |t: f64| (t < 1.5).then_some(if (0.5..1.0).contains(&t) { 45.0 } else { 57.0 });
+        assert_eq!(heights(&voice(0.0), &line), [Some(57.0); 3]);
+        // really sung there, be it softly
+        assert_eq!(heights(&voice(0.02), &line), [Some(57.0), Some(45.0), Some(57.0)]);
+        // without the same note right beside it nothing says which of the two it is
+        let alone = |t: f64| (0.5..1.0).contains(&t).then_some(45.0);
+        assert_eq!(heights(&voice(0.0), &alone), [None, Some(45.0), None]);
     }
 
     #[test]

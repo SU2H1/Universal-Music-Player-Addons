@@ -479,7 +479,7 @@ mod tests {
     use crate::words::Piece;
 
     fn line(start: f64, end: f64) -> Line {
-        Line { start, end, pieces: vec![Piece { text: "あ".into(), ruby: String::new(), start, end }] }
+        Line { start, end, pieces: vec![Piece { text: "あ".into(), ruby: String::new(), start, end }], syllables: vec![] }
     }
 
     #[test]

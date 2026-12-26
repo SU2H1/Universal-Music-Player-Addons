@@ -8,6 +8,7 @@
 
 use crate::align::{self, Timed};
 use crate::melody::{Melody, Note};
+use crate::pitch;
 use crate::readings::{is_kana, is_kanji, plain, Dictionary, Run};
 
 #[derive(Clone, Debug, PartialEq)]
@@ -24,6 +25,8 @@ pub struct Line {
     pub start: f64,
     pub end: f64,
     pub pieces: Vec<Piece>,
+    /// when its syllables begin, in their order (none: only guessed)
+    pub syllables: Vec<f64>,
 }
 
 /// A line of the file: its second, and its text in parts with a time of their own (one part
@@ -111,7 +114,7 @@ fn beats(kana: &str) -> usize {
 /// About how many syllables a word of letters has: its groups of vowels.
 fn syllables(word: &str) -> usize {
     let w: Vec<char> = word.to_lowercase().chars().filter(|c| c.is_alphabetic()).collect();
-    let vowel = |c: char| "aeiouyàáâãäåèéêëìíîïòóôõöùúûüýœæаеёиоуыэюя".contains(c);
+    let vowel = |c: char| VOWELS.contains(c);
     let mut n = w.iter().enumerate().filter(|(i, c)| vowel(**c) && (*i == 0 || !vowel(w[i - 1]))).count();
     // (a silent e at the end: "time", but not "the" or "little")
     if n > 1 && w.last() == Some(&'e') && !w.ends_with(&['l', 'e']) {
@@ -125,6 +128,13 @@ struct Beat {
     text: String,
     ruby: String,
     weight: f64,
+}
+
+impl Beat {
+    /// What is sung: the reading where there is one.
+    fn sung(&self) -> &str {
+        if self.ruby.is_empty() { &self.text } else { &self.ruby }
+    }
 }
 
 /// The pieces of a run: each beat of kana, each word of letters, and kanji under one reading.
@@ -165,8 +175,8 @@ fn split(run: &Run) -> Vec<Beat> {
     out
 }
 
-/// When the parts of a line were heard: how many characters of the line come before each, and
-/// its second.
+/// When the letters of a line were heard: how many of `Asked::sung` come before each, and its
+/// second.
 pub type Said = Vec<(usize, f64)>;
 /// A line whose words are listened for.
 #[derive(Debug)]
@@ -177,6 +187,9 @@ pub struct Asked {
     /// The file's time for it.
     pub file: f64,
     pub text: String,
+    /// The characters that are sung, readings instead of kanji, each with how many characters
+    /// of the text come before the one it belongs to.
+    pub sung: Vec<(char, usize)>,
 }
 
 /// Listens for the words of some lines, as `speech.rs` does; one answer for each, empty where
@@ -191,7 +204,7 @@ fn said_at(beats: &[Beat], said: &Said) -> Vec<Option<f64>> {
         .iter()
         .map(|b| {
             let at = before;
-            before += b.text.chars().count();
+            before += b.sung().chars().count();
             let i = said.partition_point(|s| s.0 <= at).checked_sub(1)?;
             let (from, start) = said[i];
             Some(match said.get(i + 1) {
@@ -203,11 +216,41 @@ fn said_at(beats: &[Beat], said: &Said) -> Vec<Option<f64>> {
         .collect()
 }
 
+const VOWELS: &str = "aeiouyàáâãäåèéêëìíîïòóôõöùúûüýœæаеёиоуыэюя";
+
+/// When the syllables of a line begin, whose characters were heard at `said`: each kana or kanji,
+/// each word of letters, and in a word the consonant before each further vowel.
+fn heard_syllables(sung: &[char], said: &Said) -> Vec<f64> {
+    let letter = |i: usize| sung.get(i).copied().filter(|c| c.is_alphanumeric());
+    let vowel = |i: usize| letter(i).is_some_and(|c| c.to_lowercase().any(|c| VOWELS.contains(c)));
+    let mut out: Vec<f64> = vec![];
+    for (k, (i, at)) in said.iter().enumerate() {
+        let Some(c) = letter(*i) else { continue };
+        let begins = if c > '\u{2E80}' {
+            !"ぁぃぅぇぉゃゅょゎァィゥェォャュョヮーっッん".contains(c)
+        } else {
+            let first = i.checked_sub(1).is_none_or(|b| letter(b).is_none_or(|b| b > '\u{2E80}'));
+            // (not the e at the end of "time")
+            let last = letter(i + 1).is_none() && c.eq_ignore_ascii_case(&'e');
+            first || vowel(*i) && !vowel(i - 1) && !last && (0..i - 1).rev().take_while(|b| letter(*b).is_some_and(|b| b <= '\u{2E80}')).any(vowel)
+        };
+        if begins {
+            // a consonant before the vowel belongs to it
+            let from = k.checked_sub(1).filter(|b| c <= '\u{2E80}' && vowel(*i) && said[*b].0 + 1 == *i && letter(i - 1).is_some_and(|b| b <= '\u{2E80}')).map_or(*at, |b| said[b].1);
+            if out.last().is_none_or(|l| from > *l) {
+                out.push(from);
+            }
+        }
+    }
+    out
+}
+
 /// How near a piece stays to the second its word was heard at: so many seconds away costs half
 /// of what a clear beginning of a sound gives.
 const NEAR: f64 = 0.1;
-/// A line begins where its first word was heard when that is so many seconds from the file's time.
-const OFF: f64 = 0.25;
+/// A line of the file so many seconds from where the voice has it is moved there before its
+/// words are listened for; nearer than that, they say better where it begins.
+const GROSS: f64 = 0.75;
 /// How late a line of the file may be, in seconds, to be looked for in the phrase before its time.
 const LATE: f64 = 2.5;
 
@@ -229,29 +272,6 @@ impl Voice<'_> {
             (t, self.0.onset[f] as f64 + if quiet { 0.5 } else { 0.0 } - (t - at).abs() * 1.6)
         });
         best.max_by(|a, b| a.1.total_cmp(&b.1)).filter(|b| b.1 > 0.0).map_or(at, |b| b.0)
-    }
-
-    /// The first moment from this one on at which the voice is heard (not within a second: this
-    /// one).
-    fn next(&self, at: f64) -> f64 {
-        let (a, b) = (self.frame(at), self.frame(at + 1.0));
-        (a..b).find(|f| self.0.active[*f]).map_or(at, |f| if f == a { at } else { f as f64 * self.0.step })
-    }
-
-    /// The beginning of the phrase that goes on at a moment (never before `least`): the voice
-    /// from there on stops for no more than a consonant or a breath.
-    fn since(&self, at: f64, least: f64) -> f64 {
-        const BREATH_S: f64 = 0.2;
-        let mut first = at;
-        for f in (self.frame(least)..self.frame(at)).rev() {
-            let t = f as f64 * self.0.step;
-            if self.0.active[f] {
-                first = t;
-            } else if first - t > BREATH_S {
-                break;
-            }
-        }
-        first
     }
 
     /// The last moment the voice is heard in a stretch (its beginning when it never is).
@@ -407,6 +427,8 @@ pub fn lines(lrc: &str, dictionary: Option<&Dictionary>, melody: &Melody, heard:
             return false;
         }
         let Some(by) = shift else { return false };
+        // (the voice shows roughly where a line is; how it is sung is heard word by word)
+        let by = if listen.is_some() && by.abs() < GROSS { 0.0 } else { by };
         let at = (l.at + by).max(last);
         l.parts.iter_mut().for_each(|p| p.0 += at - l.at);
         (l.at, last) = (at, at);
@@ -444,7 +466,7 @@ pub fn lines(lrc: &str, dictionary: Option<&Dictionary>, melody: &Melody, heard:
         }
     };
     for i in 0..drafts.len() {
-        if drafts[i].parts.len() == 1 {
+        if drafts[i].parts.len() == 1 && listen.is_none() {
             let at = voice.begins(drafts[i].start);
             begin(&mut drafts, i, at);
         }
@@ -455,32 +477,23 @@ pub fn lines(lrc: &str, dictionary: Option<&Dictionary>, melody: &Melody, heard:
     paces.sort_by(f64::total_cmp);
     let of = |share: f64| paces.get((paces.len() as f64 * share) as usize).copied().unwrap_or(0.25);
     let (pace, usual) = (of(0.5), of(0.35));
-    // the lines without word times of their own are listened to, each from where its phrase
-    // begins: the file may be late (but the line before needs its time first)
+    // the lines without word times of their own are listened to: the file may be late
     let (known, asked): (Vec<usize>, Vec<_>) = (0..drafts.len()).filter(|i| drafts[*i].parts.len() == 1).map(|i| {
         let d = &drafts[i];
-        let least = i.checked_sub(1).map_or(0.0, |b| drafts[b].start + drafts[b].weight * pace);
-        let text = d.parts[0].1.iter().map(|b| b.text.as_str()).collect();
-        (i, Asked { from: voice.since(d.start, least.max(d.start - LATE)), to: d.most(pace), file: d.start, text })
+        let (mut text, mut sung, mut before) = (String::new(), vec![], 0);
+        for b in &d.parts[0].1 {
+            sung.extend(b.sung().chars().enumerate().map(|(k, c)| (c, before + if b.ruby.is_empty() { k } else { 0 })));
+            before += b.text.chars().count();
+            text += &b.text;
+        }
+        (i, Asked { from: (d.start - LATE).max(0.0), to: d.most(pace), file: d.start, text, sung })
     }).unzip();
     let mut said = vec![Said::new(); drafts.len()];
     if let Some(listen) = listen {
-        for ((i, mut s), a) in known.into_iter().zip(listen(&asked)).zip(&asked) {
-            // (a bracket or a dash is not heard)
-            let letters: Vec<bool> = a.text.chars().map(char::is_alphanumeric).collect();
-            s.retain(|(at, _)| letters.get(*at) == Some(&true));
-            // (the file's time is the better one when both are about the same ...)
-            let far = |t: f64| (t - drafts[i].start).abs() > OFF;
-            // (... but when the voice begins with the word after a silence, so does the line)
-            let after_silence = |t: f64| voice.heard((t - 0.3).max(0.0), t) < 0.05;
-            // the blank before a Japanese line is heard too: the line begins with it when the voice
-            // does, and otherwise the last word before is still held there
-            let first = s.partition_point(|p| p.0 == s[0].0);
-            let first = s[..first].iter().map(|f| (f.1, voice.next(f.1)));
-            let first = first.clone().find(|f| after_silence(f.1)).or(first.last()).filter(|_| !letters[..s[0].0].contains(&true));
-            if let Some((_, at)) = first.filter(|(heard, at)| far(*heard) && far(*at) || *at < drafts[i].start && after_silence(*at)) {
-                begin(&mut drafts, i, at);
-            }
+        // (from the last one on: each ends where the next one begins)
+        for (i, s) in known.into_iter().zip(listen(&asked)).rev() {
+            let at = s.first().map_or_else(|| voice.begins(drafts[i].start), |f| f.1);
+            begin(&mut drafts, i, at);
             said[i] = s;
         }
     }
@@ -488,8 +501,10 @@ pub fn lines(lrc: &str, dictionary: Option<&Dictionary>, melody: &Melody, heard:
         .into_iter()
         .zip(said)
         .map(|(d, said)| {
-            let most = d.most(pace);
-            let mut end = voice.ends(d.start, most);
+            // (its last word is there, whether or not it is known for the singer's)
+            let last = said.last().map_or(0.0, |s| (s.1 + usual).min(d.limit));
+            let most = d.most(pace).max(last);
+            let mut end = voice.ends(d.start, most).max(last);
             if end < d.start + 0.3 {
                 end = most.min(d.start + d.weight * pace);
             }
@@ -498,7 +513,12 @@ pub fn lines(lrc: &str, dictionary: Option<&Dictionary>, melody: &Melody, heard:
             for (i, (at, beats)) in d.parts.iter().enumerate() {
                 let from = if d.parts.len() == 1 { d.start } else { *at };
                 let to = d.parts.get(i + 1).map_or(end.max(from + 0.15), |p| p.0.max(from));
-                let ends = voice.lay(beats, from, to, usual, &said_at(beats, &said));
+                let known = said_at(beats, &said);
+                let ends = if known.len() > 1 && known.iter().skip(1).all(Option::is_some) {
+                    known.iter().skip(1).flatten().map(|t| t.clamp(from, to)).collect()
+                } else {
+                    voice.lay(beats, from, to, usual, &known)
+                };
                 let mut start = from;
                 for (k, b) in beats.iter().enumerate() {
                     let e = ends.get(k).copied().unwrap_or(to);
@@ -513,9 +533,50 @@ pub fn lines(lrc: &str, dictionary: Option<&Dictionary>, melody: &Melody, heard:
             }
             let end = pieces.last().map_or(end, |p| p.end);
             let start = pieces.first().map_or(d.start, |p| p.start);
-            Line { start, end, pieces }
+            // (word times of the file's own say where words begin, guessed ones nothing)
+            let syllables = if d.parts.len() > 1 {
+                pieces.iter().map(|p| p.start).collect()
+            } else {
+                heard_syllables(&d.parts.iter().flat_map(|p| p.1.iter().flat_map(|b| b.sung().chars())).collect::<Vec<char>>(), &said)
+            };
+            Line { start, end, pieces, syllables }
         })
         .collect()
+}
+
+/// The notes of the words that have none because their height moves too quickly for one: each at
+/// the height where it is heard best.
+pub fn missing(lines: &[Line], melody: &Melody, voice: &pitch::Line) -> Vec<Note> {
+    /// for how many seconds a word is heard at least, with what silence in it, and how surely
+    const LEAST: f64 = 0.1;
+    const GAP: f64 = 0.05;
+    const SURE: f32 = 0.4;
+    let step = melody.step;
+    let frame = |t: f64| ((t / step).round().max(0.0) as usize).min(voice.pitch.len());
+    let of = |p: &Piece| {
+        if melody.sung(p.start, p.end) >= 0.06 {
+            return None;
+        }
+        // the longest sound in it, up to the next note
+        let after = melody.notes.get(melody.notes.partition_point(|n| n.start < p.start)).map_or(p.end, |n| n.start.min(p.end));
+        let (mut best, mut now) = (0..0, 0..0);
+        for f in (frame(p.start)..frame(after)).filter(|f| voice.pitch[*f].is_some()) {
+            let goes_on = !now.is_empty() && (f - now.end) as f64 * step <= GAP;
+            now = if goes_on { now.start..f + 1 } else { f..f + 1 };
+            if now.len() > best.len() {
+                best = now.clone();
+            }
+        }
+        let (mut sum, mut all, mut n) = (0.0f32, 0.0f32, 0.0f32);
+        for (p, f) in best.clone().filter_map(|f| Some((voice.pitch[f]?, f))) {
+            let sure = voice.sure.get(f).copied().unwrap_or(1.0);
+            (sum, all, n) = (sum + p * sure, all + sure, n + 1.0);
+        }
+        let mut note = Note { start: best.start as f64 * step, end: best.end as f64 * step, semitone: (sum / all - melody.tuning).round() as i32, sure: 1.0 };
+        note.sure = note.heard(voice, melody.tuning, step);
+        (note.length() >= LEAST && all >= SURE * n).then_some(note)
+    };
+    lines.iter().flat_map(|l| &l.pieces).filter_map(of).collect()
 }
 
 /// Another note belongs to the last word of a line when it begins so many seconds after it;
@@ -526,13 +587,14 @@ const CLOSE: f64 = 0.15;
 const LONG: f64 = 0.5;
 /// and when it goes on from the note before without a break, but not for ever.
 const JOINED: f64 = 0.02;
+const BREAK: f64 = 0.3;
 const HELD: f64 = 2.5;
 
 /// How long the first of these notes is held, when its height moves by no more than a tone.
-fn held(notes: &[Note]) -> f64 {
+fn held(notes: &[Note], unbroken: impl Fn(f64, f64) -> bool) -> f64 {
     let mut end = notes[0].end;
     for n in &notes[1..] {
-        if n.start - end > JOINED || (n.semitone - notes[0].semitone).abs() > 2 {
+        if n.start - end > JOINED && !unbroken(end, n.start) || (n.semitone - notes[0].semitone).abs() > 2 {
             break;
         }
         end = n.end;
@@ -547,7 +609,12 @@ pub fn finish(lines: &mut [Line], melody: &mut Melody) {
     let next: Vec<f64> = lines.iter().skip(1).map(|l| l.start - 0.15).chain([f64::MAX]).collect();
     for (l, next) in lines.iter_mut().zip(next) {
         let Some(last) = l.pieces.last_mut() else { continue };
-        let notes = &mut melody.notes;
+        let Melody { notes, active, step, .. } = &mut *melody;
+        // whether the voice goes on from one note to the next, only not at a clear height
+        let unbroken = |a: f64, b: f64| {
+            let frame = |t: f64| ((t / *step).round() as usize).min(active.len());
+            b - a < BREAK && active[frame(a)..frame(b).max(frame(a))].iter().filter(|a| !**a).count() <= 2
+        };
         let first = notes.partition_point(|n| n.end <= last.start + 0.1);
         let after = notes.partition_point(|n| n.start < next);
         // (a word of several syllables is longer)
@@ -559,7 +626,7 @@ pub fn finish(lines: &mut [Line], melody: &mut Melody) {
             let since = n.start - last.start - more;
             let on = since <= SOON || end.is_none_or(|e| {
                 let gap = n.start - e;
-                gap <= JOINED && since <= HELD || since <= WORD && (gap <= CLOSE || held(&notes[i..after]) > LONG)
+                (gap <= JOINED || unbroken(e, n.start)) && since <= HELD || since <= WORD && (gap <= CLOSE || held(&notes[i..after], unbroken) > LONG)
             });
             if !on {
                 notes.drain(i..after);
@@ -612,21 +679,17 @@ mod tests {
     }
 
     #[test]
-    fn a_line_that_is_late_in_the_file_is_looked_for_in_its_phrase() {
-        // the voice sings from 1 to 4 seconds; the file has the line at 2.4
+    fn a_line_that_is_late_in_the_file_is_looked_for_before_its_time() {
+        // the voice sings from 1 to 4 seconds; the file has the line at 2.9
         let m = voice(&[1.0, 1.5, 2.0, 2.5], 4.0, 8.0);
         let asked = std::cell::RefCell::new(vec![]);
         let listen = |l: &[Asked]| {
             asked.borrow_mut().extend(l.iter().map(|l| l.from));
             l.iter().map(|_| vec![(0, 1.0), (4, 1.5)]).collect()
         };
-        let l = lines("[00:02.40]Four little words here", None, &m, &m.active, 8.0, Some(&listen));
-        assert!((asked.borrow()[0] - 1.0).abs() < 0.05, "{asked:?}");
+        let l = lines("[00:02.90]Four little words here", None, &m, &m.active, 8.0, Some(&listen));
+        assert!((asked.borrow()[0] - 0.4).abs() < 0.01, "{asked:?}");
         assert!((l[0].start - 1.0).abs() < 0.05, "{l:?}");
-        // a line before it that is still sung there keeps its words
-        asked.borrow_mut().clear();
-        lines("[00:01.00]Four little words here\n[00:02.40]And four more words", None, &m, &m.active, 8.0, Some(&listen));
-        assert!(asked.borrow()[1] > 2.0, "{asked:?}");
     }
 
     #[test]
@@ -670,13 +733,17 @@ mod tests {
         };
         let l = lines(lrc, None, &m, &[], 10.0, Some(&heard));
         let at = |l: &Line, word: &str| l.pieces.iter().find(|p| p.text.starts_with(word)).map(|p| p.start).unwrap();
-        for (line, word, t) in [(0, "Hello", 1.0), (0, "my", 3.0), (0, "friend", 3.4), (1, "Good", 5.8), (1, "night", 7.0), (2, "Bye", 9.0), (2, "now", 9.4)] {
-            assert!((at(&l[line], word) - t).abs() < 0.06, "{word}: {:?}", l[line].pieces);
+        for (line, word, t) in [(0, "Hello", 1.05), (0, "my", 3.0), (0, "friend", 3.4), (1, "Good", 5.8), (1, "night", 7.0), (2, "Bye", 9.0), (2, "now", 9.4)] {
+            assert!((at(&l[line], word) - t).abs() < 0.01, "{word}: {:?}", l[line].pieces);
         }
+        // only what was heard or stands in the file says where notes begin
+        assert_eq!((&l[0].syllables[..], &l[2].syllables[..]), (&[1.05, 3.0, 3.4][..], &[9.0, 9.4][..]));
         assert!(l.windows(2).all(|w| w[0].end <= w[1].start + 1e-9), "{l:?}");
         // where nothing was heard the words are laid out as before
         let nothing = |asked: &[Asked]| vec![vec![]; asked.len()];
-        assert_eq!(lines(lrc, None, &m, &[], 10.0, Some(&nothing)), lines(lrc, None, &m, &[], 10.0, None));
+        let (l, before) = (lines(lrc, None, &m, &[], 10.0, Some(&nothing)), lines(lrc, None, &m, &[], 10.0, None));
+        assert!(l.iter().zip(&before).all(|(a, b)| a.pieces.iter().zip(&b.pieces).all(|(a, b)| a.text == b.text && (a.start - b.start).abs() < 0.05)), "{l:?} {before:?}");
+        assert!(l[..2].iter().chain(&before[..2]).all(|l| l.syllables.is_empty()));
     }
 
     #[test]
@@ -686,28 +753,55 @@ mod tests {
         let mut m = voice(&[0.65, 0.9, 3.1, 3.7], 5.0, 8.0);
         let rest = m.active.len() * 9 / 32..m.active.len() * 12 / 32;
         m.active[rest].fill(false);
-        let heard = |_: &[Asked]| vec![vec![(0, 0.61), (3, 0.85), (10, 3.15), (15, 3.75), (18, 3.97)]];
+        let heard = |_: &[Asked]| vec![vec![(0, 0.65), (3, 0.9), (10, 3.1), (15, 3.7), (18, 3.97)]];
         let l = lines("[00:02.07]To you... yes, my love", None, &m, &m.active, 8.0, Some(&heard));
         let at = |word: &str| l[0].pieces.iter().find(|p| p.text.starts_with(word)).map(|p| p.start).unwrap();
         for (word, t) in [("To", 0.65), ("you", 0.9), ("yes", 3.1), ("my", 3.7)] {
-            assert!((at(word) - t).abs() < 0.06, "{word}: {:?}", l[0].pieces);
+            assert!((at(word) - t).abs() < 0.01, "{word}: {:?}", l[0].pieces);
         }
+        // the line ends no sooner than its last word is heard
+        assert!(l[0].end > 4.0, "{l:?}");
     }
 
     #[test]
-    fn a_line_after_a_silence_begins_with_the_voice() {
-        // the voice comes back at 5.0; the file's time is nearer to a beginning inside the word
-        let mut m = voice(&[1.0, 5.0, 5.2], 7.0, 8.0);
-        let silence = m.active.len() * 3 / 8..m.active.len() * 5 / 8;
-        m.active[silence].fill(false);
-        let heard = |_: &[Asked]| vec![vec![(0, 1.0), (6, 1.6)], vec![(0, 4.95), (5, 5.6)]];
-        let l = lines("[00:01.00]Hello friend\n[00:05.32]Stay here", None, &m, &m.active, 8.0, Some(&heard));
-        assert!((l[1].start - 5.0).abs() < 0.03, "{l:?}");
+    fn syllables_are_known_from_their_letters() {
+        // each letter a tenth of a second after the one before
+        let of = |text: &str| {
+            let sung: Vec<char> = text.chars().collect();
+            let said: Said = (0..sung.len()).filter(|i| sung[*i].is_alphanumeric()).map(|i| (i, i as f64)).collect();
+            heard_syllables(&sung, &said).iter().map(|t| *t as usize).collect::<Vec<_>>()
+        };
+        // (small kana, a long one, っ and ん belong to the one before)
+        assert_eq!(of("きょうがっこうへ"), [0, 2, 3, 5, 6, 7]);
+        assert_eq!(of("らーんら"), [0, 3]);
+        // no-tice, but time; you; beau-ti-ful; a-way
+        assert_eq!(of("notice time you"), [0, 2, 7, 12]);
+        assert_eq!(of("beautiful away"), [0, 4, 6, 10, 11]);
+        assert_eq!(of("Hello, 光る"), [0, 3, 7, 8]);
+    }
+
+    #[test]
+    fn a_word_whose_height_only_slides_has_a_note_too() {
+        let step = 0.01;
+        let piece = |start: f64, end: f64| Piece { text: "Don't ".into(), ruby: String::new(), start, end };
+        let line = Line { start: 1.0, end: 2.0, pieces: vec![piece(1.0, 1.5), piece(1.5, 2.0)], syllables: vec![] };
+        // from 58 to 62 in three tenths of a second, clearest in the middle
+        let slide = |sure: f32| pitch::Line {
+            pitch: (0..300).map(|f| (110..140).contains(&f).then(|| 58.0 + (f - 110) as f32 / 7.5)).collect(),
+            sure: (0..300).map(|f| if (120..130).contains(&f) { sure } else { sure / 2.0 }).collect(),
+            ..Default::default()
+        };
+        let melody = |start: f64| Melody { notes: vec![Note { start, end: start + 0.4, semitone: 60, sure: 1.0 }], step, ..Default::default() };
+        let more = missing(std::slice::from_ref(&line), &melody(1.5), &slide(0.9));
+        assert_eq!(more.iter().map(|n| ((n.start * 100.0).round(), (n.end * 100.0).round(), n.semitone)).collect::<Vec<_>>(), [(110.0, 140.0, 60)]);
+        // not where it is hardly heard, nor where the word has a note
+        assert!(missing(std::slice::from_ref(&line), &melody(1.5), &slide(0.4)).is_empty());
+        assert!(missing(std::slice::from_ref(&line), &melody(1.2), &slide(0.9)).is_empty());
     }
 
     #[test]
     fn a_line_ends_with_its_last_word() {
-        let line = |start: f64, word: &str| Line { start, end: start + 6.0, pieces: vec![Piece { text: word.into(), ruby: String::new(), start, end: start + 6.0 }] };
+        let line = |start: f64, word: &str| Line { start, end: start + 6.0, pieces: vec![Piece { text: word.into(), ruby: String::new(), start, end: start + 6.0 }], syllables: vec![] };
         let ends = |word: &str, notes: &[(f64, f64, i32)]| {
             let mut m = Melody { notes: notes.iter().map(|n| Note { start: n.0, end: n.1, semitone: n.2, sure: 1.0 }).collect(), ..Default::default() };
             let mut l = vec![line(1.0, word), line(9.0, "next")];
@@ -723,6 +817,14 @@ mod tests {
         assert_eq!(ends("beautiful", &[(1.0, 1.3, 60), (1.45, 1.7, 62), (1.85, 2.2, 60), (4.0, 4.5, 60)]), (3, 2.2));
         // where no note was found the line stays as it was
         assert_eq!(ends("me", &[(9.0, 9.5, 60)]), (1, 7.0));
+        // a held sound goes on where its height is not clear for a moment, but not after a silence
+        for (sounds, end) in [(true, 4.0), (false, 2.6)] {
+            let notes = [(1.0, 2.6), (2.8, 4.0)].map(|n| Note { start: n.0, end: n.1, semitone: 60, sure: 1.0 });
+            let mut m = Melody { notes: notes.to_vec(), step: 0.01, active: (0..500).map(|f| sounds || !(260..280).contains(&f)).collect(), ..Default::default() };
+            let mut l = vec![line(1.0, "me")];
+            finish(&mut l, &mut m);
+            assert_eq!(l[0].end, end);
+        }
     }
 
     #[test]
