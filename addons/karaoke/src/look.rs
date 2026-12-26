@@ -311,11 +311,15 @@ impl Paint {
     }
 
     /// The bar at the top: `left` is a button's key and name (None: the name of the add-on),
-    /// then the song, and on the right full screen and the way back to the player.
-    pub fn top(&mut self, choose: bool, song: Option<(&str, &str)>, full: bool) {
+    /// then the song, and on the right full screen and the way back to the player. `bright`: a
+    /// picture or a video lies behind it, which can be as bright as the letters.
+    pub fn top(&mut self, choose: bool, song: Option<(&str, &str)>, full: bool, bright: bool) {
         let u = self.whole();
         let w = self.full.0;
         let (y, tall) = (10.0 * u, 40.0 * u);
+        if bright {
+            self.fade((0.0, 0.0, w, 88.0 * u), "#0b1020d0", "#0b102000");
+        }
         if choose {
             self.pill("choose", (28.0 * u, y, 190.0 * u, tall), Icon::List, T::Another, false);
         } else {
@@ -712,7 +716,7 @@ mod tests {
                 let sung = [Score { points: 92.431, ..Score::default() }, Score { points: 100.0, until: Some(80.0), key: -6, ..Score::default() }];
                 let of = |e: &Entry| sung.iter().filter(|_| e.title != "Song 3").collect::<Vec<_>>();
                 p.choice(&Grid::new(w, h, true), "", Some(&songs(4)), Some((&song, "back", T::GoOn)), &of);
-                p.top(true, Some(("A", "B")), true);
+                p.top(true, Some(("A", "B")), true, true);
                 p.steering(&Steering { playing: true, at: 3.0, duration: 200.0, seeking: None, key: -2, keys: 6, vocals: 100.0, natural: true });
                 p.skipping();
                 p.after(true, true);

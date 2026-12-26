@@ -743,7 +743,8 @@ impl Karaoke {
         }
         let name = Some((self.title.as_str(), self.artist.as_str())).filter(|_| steers);
         // (the score has its own button to choose another song)
-        p.top(!self.finished, name, self.full);
+        let bright = steers && (matches!(self.video, Video::File(_)) || !self.settings.background.is_empty());
+        p.top(!self.finished, name, self.full, bright);
         if self.finished {
             p.after(self.follow, !self.scores.of(&self.entry()).is_empty());
             self.look(&mut p);
@@ -840,7 +841,7 @@ impl Karaoke {
             self.found = Some(Found::read(found));
         }
         p.choice(&grid, &self.query, self.found.as_ref(), waiting.as_ref().map(|(e, key, name)| (e, *key, *name)), &|e| self.scores.of(e));
-        p.top(false, None, self.full);
+        p.top(false, None, self.full, false);
         self.look(&mut p);
         let scrolled = m.get("scroll").and_then(|s| s.get(&look::list_key(&self.query))).and_then(Value::as_f64).unwrap_or(0.0);
         let (from, count) = grid.wanted(scrolled);

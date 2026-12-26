@@ -152,6 +152,11 @@ impl Paint {
         self.shapes.push(obj(vec![("kind", s("rect")), ("x", num(x)), ("y", num(self.top + y)), ("w", num(w)), ("h", num(h)), ("round", num(round)), ("fill", s(fill))]));
     }
 
+    /// From one colour at the top to another at the bottom (players before 2.56 leave it out).
+    pub fn fade(&mut self, (x, y, w, h): Area, from: &str, to: &str) {
+        self.shapes.push(obj(vec![("kind", s("fade")), ("x", num(x)), ("y", num(self.top + y)), ("w", num(w)), ("h", num(h)), ("from", s(from)), ("to", s(to))]));
+    }
+
     fn frame(&mut self, (x, y, w, h): Area, round: f64, line: &str, thick: f64) {
         self.shapes.push(obj(vec![
             ("kind", s("rect")),
@@ -201,6 +206,22 @@ impl Paint {
         ]));
     }
 
+    /// A text with the edge of the lyrics, for one that lies on the picture itself.
+    fn outlined(&mut self, y: f64, size: f64, color: &str, text: &str) {
+        self.shapes.push(obj(vec![
+            ("kind", s("lyric")),
+            ("x", num(self.w * 0.5)),
+            ("y", num(self.top + y)),
+            ("w", num(self.w * 0.94)),
+            ("size", num(size)),
+            ("align", s("center")),
+            ("from", s(color)),
+            ("to", s(color)),
+            ("edge", s(EDGE)),
+            ("runs", Value::Arr(vec![obj(vec![("text", s(text))])])),
+        ]));
+    }
+
     /// A sentence in the middle of the screen, on a panel.
     pub fn message(&mut self, y: f64, words: &str) {
         self.sentence((y, saying(self.h) * 2.8), words);
@@ -226,9 +247,10 @@ impl Paint {
 
     /// The song's name before the first line.
     pub fn title(&mut self, plan: &Plan, title: &str, artist: &str) {
-        let (w, size) = (self.w, plan.title[1] - plan.title[0]);
-        self.text(w * 0.5, plan.title[0], size * 0.85, "center", WHITE, title);
-        self.text(w * 0.5, plan.title[1], size * 0.45, "center", SOFT, artist);
+        let size = plan.title[1] - plan.title[0];
+        self.outlined(plan.title[0], size * 0.85, WHITE, title);
+        // (not see-through: the edge lies below the letters)
+        self.outlined(plan.title[1], size * 0.45, "#dde1ec", artist);
     }
 
     /// The place of the song's own video, with its cover in it until the video is there (`shown`:
@@ -406,6 +428,7 @@ impl Paint {
         self.rect(places[5], 8.0, PANEL);
         let head = (tall * 0.54).min(size * 2.1);
         self.text(x + wide * 0.06, y + head * 0.5, size * 0.85, "left", SOFT, self.t(T::Expression));
+        let low = (tall * 0.18).min(size * 0.6);
         let cells = 12;
         let lit = (judged.expression * cells as f32).round() as usize;
         let cell = wide * 0.88 / cells as f64;
@@ -416,7 +439,7 @@ impl Paint {
                 4..=8 => "#7dff9b",
                 _ => GOOD,
             };
-            self.rect((x + wide * 0.06 + i as f64 * cell, y + head, cell - 2.0, (tall - head) * 0.61), 2.0, color);
+            self.rect((x + wide * 0.06 + i as f64 * cell, y + head, cell - 2.0, tall - head - low), 2.0, color);
         }
     }
 
@@ -680,7 +703,7 @@ mod tests {
                 if said {
                     p.hint(&plan, p.t(T::MicFailed));
                 }
-                p.top(true, Some(("A", "B")), false);
+                p.top(true, Some(("A", "B")), false, true);
                 p.steering(&crate::look::Steering { playing: true, at: 3.0, duration: 200.0, seeking: None, key: -2, keys: 6, vocals: if natural { 100.0 } else { 0.0 }, natural });
                 p.skipping();
                 let (x, y, w1, h1) = area;
