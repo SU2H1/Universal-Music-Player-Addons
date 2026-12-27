@@ -1,5 +1,21 @@
 # Karaoke
 
+## 1.10.0
+
+**Sing on your phone.** Karaoke now runs on an Android phone by itself, without a computer. Install it there under **Settings → Add-ons → Browse add-ons…** and open **Karaoke** on the Library page. The first time, Android asks whether the player may use the microphone.
+
+- It has what the computer has: the notes with your voice on them, the lyrics with their readings, the key, the original singer, **Skip instrumental**, reservations, your score and **Your scores**. The screen fits a phone that is held upright and one on its side.
+- **You need no headphones.** Without them the microphone also hears the song from the phone's own loudspeaker. Karaoke takes the song out again, so only your voice counts. Headphones are still best when the song is loud.
+- The phone prepares each song before you sing it, which takes longer than on a computer. A song that you reserve is prepared while you sing the one before it.
+- While your computer's library is in use on the phone, you can sing its songs too.
+- The microphone's sound never leaves the phone, and Karaoke listens only while its screen is open.
+
+You cannot hear your own voice from the phone, and there is no video or picture of your own behind the lyrics there.
+
+**On a computer too:** the display stays on while you sing (with the player 2.53.0 or later), a song that has just been chosen shows its own length from the beginning, and Karaoke takes about 110 MB less memory once a song is prepared.
+
+Singing on a phone needs the Android app 1.17.0 or later.
+
 ## 1.9.0
 
 **Your phone is the remote.** Every phone or computer that is paired with the player can work Karaoke on your computer, also several at the same time. On the phone, open Universal Music Player: **Karaoke** is on its Library page while the computer's library is in use, and in the **⋯** menu beside the computer on its **Network** page. A phone without the app opens the address that the player shows under **Settings → Network** in its browser.

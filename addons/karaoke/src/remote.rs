@@ -21,7 +21,7 @@ const SIDE: f64 = 390.0;
 const EDGE: f64 = 16.0;
 const TABS: f64 = 52.0;
 const FOOT: f64 = 66.0;
-const ROW: f64 = 66.0;
+pub(crate) const ROW: f64 = 66.0;
 const BACK: &str = "#0f1429";
 const BAR: &str = "#0a0f20";
 /// What this many devices look at is remembered.
@@ -295,12 +295,11 @@ impl Paint {
             self.part_now((0.0, 0.0, SIDE, h), now, true);
             self.rect((SIDE, 0.0, 1.0, h), 0.0, "#ffffff18");
         }
-        let count = |name: T| if reserved.is_empty() { self.t(name).to_string() } else { format!("{} · {}", self.t(name), reserved.len()) };
-        let mut tabs = vec![(Tab::Songs, "tab:songs", self.t(T::Songs).to_string()), (Tab::Queue, "tab:queue", count(T::Reservations))];
+        let mut tabs = vec![("tab:songs", self.t(T::Songs).to_string(), tab == Tab::Songs), ("tab:queue", self.counted(T::Reservations, reserved.len()), tab == Tab::Queue)];
         if !wide {
-            tabs.insert(0, (Tab::Now, "tab:now", self.t(T::NowSung).to_string()));
+            tabs.insert(0, ("tab:now", self.t(T::NowSung).to_string(), tab == Tab::Now));
         }
-        self.tabs((left, w - left), &tabs, tab);
+        self.tabs((left, 0.0, w - left, TABS), 1.0, Some(BAR), &tabs);
         let foot = if !wide && tab != Tab::Now && song { FOOT } else { 0.0 };
         let area = (left, TABS, w - left, h - TABS - foot);
         let wanted = match tab {
@@ -323,21 +322,55 @@ impl Paint {
         wanted
     }
 
-    fn tabs(&mut self, (x, w): (f64, f64), tabs: &[(Tab, &str, String)], on: Tab) {
-        self.rect((x, 0.0, w, TABS), 0.0, BAR);
+    /// A name with how many there are of it, if any.
+    pub(crate) fn counted(&self, name: T, n: usize) -> String {
+        if n > 0 { format!("{} · {n}", self.t(name)) } else { self.t(name).to_string() }
+    }
+
+    /// The names of parts beside each other: the key, the name, and whether it is the one shown.
+    /// (`k`: how large, here and below)
+    pub(crate) fn tabs(&mut self, (x, y, w, h): Area, k: f64, back: Option<&str>, tabs: &[(&str, String, bool)]) {
+        if let Some(back) = back {
+            self.rect((x, y, w, h), 0.0, back);
+        }
         let each = w / tabs.len() as f64;
-        for (i, (tab, key, name)) in tabs.iter().enumerate() {
+        for (i, (key, name, on)) in tabs.iter().enumerate() {
             let x = x + i as f64 * each;
-            self.button(key, (x, 0.0, each, TABS), 0.0, None, "");
-            self.text_in(x + each / 2.0, TABS / 2.0, each - 12.0, 15.0, "center", if *tab == on { WHITE } else { SOFT }, name);
-            if *tab == on {
-                self.rect((x + 14.0, TABS - 3.0, each - 28.0, 3.0), 1.5, GOOD);
+            self.button(key, (x, y, each, h), 0.0, None, "");
+            self.text_in(x + each / 2.0, y + h / 2.0, each - 12.0 * k, 15.0 * k, "center", if *on { WHITE } else { SOFT }, name);
+            if *on {
+                self.rect((x + 14.0 * k, y + h - 3.0 * k, each - 28.0 * k, 3.0 * k), 1.5 * k, GOOD);
             }
         }
     }
 
+    /// A box to search in, with the words in it, and a cross that empties it.
+    pub(crate) fn search(&mut self, field: &str, (x, y, w): (f64, f64, f64), k: f64, query: &str) {
+        let h = 44.0 * k;
+        self.rect((x, y, w, h), h / 2.0, "#ffffff1c");
+        self.sign(Icon::Search, (x + 16.0 * k, y + 14.0 * k, 16.0 * k, 16.0 * k), SOFT);
+        let (at, long) = (x + 44.0 * k, w - 92.0 * k);
+        self.shapes.push(obj(vec![
+            ("kind", s("field")),
+            ("key", s(field)),
+            ("x", num(at)),
+            ("y", num(y)),
+            ("w", num(long)),
+            ("h", num(h)),
+            ("size", num(16.0 * k)),
+            ("value", s(query)),
+            ("fill", s(WHITE)),
+        ]));
+        if query.is_empty() {
+            self.text_in(at, y + h / 2.0, long, 16.0 * k, "left", SOFT, self.t(T::Search));
+        } else {
+            self.button("clear", (x + w - h, y, h, h), h / 2.0, None, self.t(T::ClearSearch));
+            self.sign(Icon::Cross, (x + w - 28.0 * k, y + 16.0 * k, 12.0 * k, 12.0 * k), SOFT);
+        }
+    }
+
     /// Text over at most `lines` lines, from `y` down, each in the middle.
-    fn words(&mut self, (x, y, w): (f64, f64, f64), size: f64, lines: usize, color: &str, words: &str) {
+    pub(crate) fn words(&mut self, (x, y, w): (f64, f64, f64), size: f64, lines: usize, color: &str, words: &str) {
         self.shapes.push(obj(vec![
             ("kind", s("words")),
             ("x", num(x + w / 2.0)),
@@ -525,26 +558,7 @@ impl Paint {
     /// The songs of the library with a search box; the first one wanted, and how many.
     fn part_songs(&mut self, (x, y, w, h): Area, view: &View, reserved: &[Reserved], scroll: &dyn Fn(&str) -> f64) -> (usize, usize) {
         let (left, room) = (x + EDGE, w - 2.0 * EDGE);
-        self.rect((left, y + 10.0, room, 44.0), 22.0, "#ffffff1c");
-        self.sign(Icon::Search, (left + 16.0, y + 24.0, 16.0, 16.0), SOFT);
-        let (at, long) = (left + 44.0, room - 92.0);
-        self.shapes.push(obj(vec![
-            ("kind", s("field")),
-            ("key", s(&view.field())),
-            ("x", num(at)),
-            ("y", num(y + 10.0)),
-            ("w", num(long)),
-            ("h", num(44.0)),
-            ("size", num(16.0)),
-            ("value", s(&view.query)),
-            ("fill", s(WHITE)),
-        ]));
-        if view.query.is_empty() {
-            self.text_in(at, y + 32.0, long, 16.0, "left", SOFT, self.t(T::Search));
-        } else {
-            self.button("clear", (left + room - 44.0, y + 10.0, 44.0, 44.0), 22.0, None, self.t(T::ClearSearch));
-            self.sign(Icon::Cross, (left + room - 28.0, y + 26.0, 12.0, 12.0), SOFT);
-        }
+        self.search(&view.field(), (left, y + 10.0, room), 1.0, &view.query);
         let area = (left, y + 64.0, w - EDGE, h - 64.0);
         let key = list_key(&view.query);
         let rows = (area.3 / ROW).ceil().max(1.0) as usize + 1;
@@ -557,30 +571,37 @@ impl Paint {
                 for (i, song) in found.list.iter().enumerate() {
                     let y = (found.from + i) as f64 * ROW;
                     p.button(&song.key(), (0.0, y, room, ROW - 8.0), 12.0, Some(CARD), "");
-                    p.row((0.0, y, room - 60.0, ROW - 8.0), &song.path, &song.title, &song.artist);
-                    let (at, half) = (room - 51.0, y + (ROW - 8.0) / 2.0);
-                    match reserved.iter().position(|r| r.song.path == song.path) {
-                        Some(n) => {
-                            p.button(&song.reserve_key(), (at, half - 21.0, 42.0, 42.0), 21.0, Some(ON), p.t(T::TakeBack));
-                            p.text_in(at + 21.0, half, 34.0, 17.0, "center", WHITE, &(n + 1).to_string());
-                        }
-                        None => {
-                            p.button(&song.reserve_key(), (at, half - 21.0, 42.0, 42.0), 21.0, Some(PILL), p.t(T::Reserve));
-                            p.sign(Icon::Plus, (at + 13.5, half - 7.5, 15.0, 15.0), WHITE);
-                        }
-                    }
+                    p.row((0.0, y, room - 60.0, ROW - 8.0), 1.0, &song.path, &song.title, &song.artist);
+                    p.plus(song, (room - 51.0, y + (ROW - 8.0) / 2.0), 1.0, reserved.iter().position(|r| r.song.path == song.path));
                 }
             });
         }
         (first, rows * 3)
     }
 
+    /// The button that reserves a song, with a +, or takes the reservation back, with its `place`
+    /// among them: `at` is its left side and its middle.
+    pub(crate) fn plus(&mut self, song: &Entry, (x, half): (f64, f64), k: f64, place: Option<usize>) {
+        let d = 42.0 * k;
+        let r = (x, half - d / 2.0, d, d);
+        match place {
+            Some(n) => {
+                self.button(&song.reserve_key(), r, d / 2.0, Some(ON), self.t(T::TakeBack));
+                self.text_in(x + d / 2.0, half, 34.0 * k, 17.0 * k, "center", WHITE, &(n + 1).to_string());
+            }
+            None => {
+                self.button(&song.reserve_key(), r, d / 2.0, Some(PILL), self.t(T::Reserve));
+                self.sign(Icon::Plus, (x + 13.5 * k, half - 7.5 * k, 15.0 * k, 15.0 * k), WHITE);
+            }
+        }
+    }
+
     /// A song's cover, its title and what is below it.
-    fn row(&mut self, (x, y, w, h): Area, path: &str, title: &str, under: &str) {
-        self.cover((x + 6.0, y + 6.0, h - 12.0), 8.0, path);
-        let left = x + h + 6.0;
-        self.line((left, y + h * 0.34, w - h - 12.0), 16.0, "left", WHITE, title);
-        self.line((left, y + h * 0.7, w - h - 12.0), 13.0, "left", SOFT, under);
+    pub(crate) fn row(&mut self, (x, y, w, h): Area, k: f64, path: &str, title: &str, under: &str) {
+        self.cover((x + 6.0 * k, y + 6.0 * k, h - 12.0 * k), 8.0 * k, path);
+        let left = x + h + 6.0 * k;
+        self.line((left, y + h * 0.34, w - h - 12.0 * k), 16.0 * k, "left", WHITE, title);
+        self.line((left, y + h * 0.7, w - h - 12.0 * k), 13.0 * k, "left", SOFT, under);
     }
 
     /// The reservations, in the order they are sung.
@@ -592,20 +613,26 @@ impl Paint {
             self.words((x + EDGE, y + 34.0, room), 14.0, 3, SOFT, self.t(T::ReserveHere));
             return;
         }
+        self.waiting_list((x + EDGE, y, w - EDGE, h), EDGE, 1.0, reserved, scroll("reserved"));
+    }
+
+    /// The reserved songs in a list that scrolls, `margin` narrower than its `area`.
+    pub(crate) fn waiting_list(&mut self, (x, y, w, h): Area, margin: f64, k: f64, reserved: &[Reserved], scrolled: f64) {
         // (only what is in sight of a long list, and a screen more on both sides)
-        let rows = (h / ROW).ceil() as usize + 1;
-        let first = ((scroll("reserved") / ROW).max(0.0) as usize).saturating_sub(rows);
-        self.scrolled("reserved", (x + EDGE, y, w - EDGE, h), 12.0 + reserved.len() as f64 * ROW, |p| {
+        let (each, room) = (ROW * k, w - margin);
+        let rows = (h / each).ceil() as usize + 1;
+        let first = ((scrolled / each).max(0.0) as usize).saturating_sub(rows);
+        self.scrolled("reserved", (x, y, w, h), 12.0 * k + reserved.len() as f64 * each, |p| {
             for (i, r) in reserved.iter().enumerate().skip(first).take(rows * 3) {
-                let y = 12.0 + i as f64 * ROW;
-                let half = y + (ROW - 8.0) / 2.0;
-                p.rect((0.0, y, room, ROW - 8.0), 12.0, CARD);
-                p.text_in(20.0, half, 32.0, 17.0, "center", if i == 0 { GOOD } else { WHITE }, &(i + 1).to_string());
-                p.row((36.0, y, room - if i > 0 { 140.0 } else { 92.0 }, ROW - 8.0), &r.song.path, &r.song.title, &r.under());
+                let (y, tall, d) = (12.0 * k + i as f64 * each, each - 8.0 * k, 42.0 * k);
+                let half = y + tall / 2.0;
+                p.rect((0.0, y, room, tall), 12.0 * k, CARD);
+                p.text_in(20.0 * k, half, 32.0 * k, 17.0 * k, "center", if i == 0 { GOOD } else { WHITE }, &(i + 1).to_string());
+                p.row((36.0 * k, y, room - if i > 0 { 140.0 } else { 92.0 } * k, tall), k, &r.song.path, &r.song.title, &r.under());
                 if i > 0 {
-                    p.round(&format!("lift:{}", r.id), (room - 98.0, half - 21.0, 42.0), Icon::Up, T::MoveUp, false);
+                    p.round(&format!("lift:{}", r.id), (room - 98.0 * k, half - d / 2.0, d), Icon::Up, T::MoveUp, false);
                 }
-                p.round(&format!("drop:{}", r.id), (room - 50.0, half - 21.0, 42.0), Icon::Cross, T::TakeBack, false);
+                p.round(&format!("drop:{}", r.id), (room - 50.0 * k, half - d / 2.0, d), Icon::Cross, T::TakeBack, false);
             }
         });
     }
@@ -616,7 +643,7 @@ impl Paint {
         let y = h - FOOT;
         self.rect((0.0, y, w, FOOT), 0.0, BAR);
         self.button("to-now", (0.0, y, w - 70.0, FOOT), 0.0, None, self.t(T::NowSung));
-        self.row((EDGE - 6.0, y + 3.0, w - 80.0, FOOT - 6.0), &b.song.path, &b.song.title, &b.song.artist);
+        self.row((EDGE - 6.0, y + 3.0, w - 80.0, FOOT - 6.0), 1.0, &b.song.path, &b.song.title, &b.song.artist);
         let at = (w - 62.0, y + 10.0, 46.0);
         match b.is {
             Is::Sung if b.steering.playing => self.round("play", at, Icon::Pause, T::Pause, true),
@@ -641,7 +668,7 @@ impl Paint {
             v.push(("over".into(), "#00000000".into()));
         }
         let (left, room) = (x + EDGE, wide - 2.0 * EDGE);
-        self.row((left - 6.0, y + 10.0, room, 64.0), &song.path, &song.title, &song.artist);
+        self.row((left - 6.0, y + 10.0, room, 64.0), 1.0, &song.path, &song.title, &song.artist);
         let mut y = y + 86.0;
         let ends = matches!(now.is, Is::Soon(_) | Is::Sung);
         let r = (left, y, room, 58.0);
@@ -662,18 +689,18 @@ impl Paint {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use crate::queue::Queue;
     use crate::tests::{evening, picture, player, ready, Asked};
     use ump_addon::json::parse;
 
-    fn number(v: &Value, k: &str) -> f64 {
+    pub(crate) fn number(v: &Value, k: &str) -> f64 {
         v.get(k).and_then(Value::as_f64).unwrap_or(0.0)
     }
 
     /// The keys of what can be touched, those in a list too. Everything lies in what holds it.
-    fn keys(shapes: &[Value], (w, h): (f64, f64), of: &str) -> Vec<String> {
+    pub(crate) fn keys(shapes: &[Value], (w, h): (f64, f64), of: &str) -> Vec<String> {
         let mut out = vec![];
         for v in shapes {
             let (kind, key) = (v.str_of("kind"), v.str_of("key").to_string());
@@ -687,7 +714,7 @@ mod tests {
                         _ => (x - long / 2.0, x + long / 2.0),
                     }
                 }
-                "words" => (x - number(v, "w") / 2.0, x + number(v, "w") / 2.0),
+                "words" if v.str_of("align") == "center" => (x - number(v, "w") / 2.0, x + number(v, "w") / 2.0),
                 "path" | "circle" => (0.0, 0.0),
                 _ => (x, x + number(v, "w")),
             };

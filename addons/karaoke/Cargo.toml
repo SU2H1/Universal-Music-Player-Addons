@@ -1,7 +1,7 @@
 [package]
 name = "ump-addon-karaoke"
 description = "Karaoke, an add-on for Universal Music Player: takes the singer out of a song, shows its lyrics and notes, and scores your singing."
-version = "1.9.0"
+version = "1.10.0"
 edition.workspace = true
 license.workspace = true
 repository.workspace = true
@@ -10,10 +10,15 @@ publish = false
 
 [package.metadata.addon]
 player = "2.50.0"   # the first version that tells its outputs and takes files of this size
+phone = "1.17.0"    # the first version of the Android app that shows an add-on's screen and has a microphone for it
 
 [lib]
 name = "ump_karaoke"
 crate-type = ["cdylib"]
+
+[features]
+# the screen of a phone on a computer as well, to look at it there (no published file has it)
+phone = []
 
 [dependencies]
 ump-addon.workspace = true

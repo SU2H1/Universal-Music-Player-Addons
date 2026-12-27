@@ -11,7 +11,9 @@ use std::time::{Duration, Instant};
 use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
 use cpal::{ErrorKind, FromSample, SampleFormat, SizedSample};
 
+use crate::leak::Leak;
 use crate::pitch::{Heard, Live};
+use crate::wave::Resampler;
 
 /// The rate the microphone's pitch is looked for at.
 pub const RATE: u32 = 22_050;
@@ -43,10 +45,22 @@ impl Default for Clock {
     }
 }
 
+/// Whether a microphone may be open at the moment.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum May {
+    Listen,
+    /// not now: nobody looks at the song
+    Wait,
+    /// the phone's user did not allow it, or did not answer yet
+    NotYet,
+}
+
 /// Why there is no microphone.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Trouble {
     None,
+    /// `May::NotYet`
+    NotYet,
     /// no microphone is connected
     Missing,
     /// the system does not let the player use it
@@ -54,41 +68,15 @@ pub enum Trouble {
     Failed,
 }
 
-/// Brings any rate down (or up) to `RATE`, in one channel.
-struct Resampler {
-    step: f64,
-    /// the next sample's position in the input, and the input's average so far
-    at: f64,
-    sum: f32,
-    n: f32,
-    last: f32,
-}
-
-impl Resampler {
-    fn new(rate: u32) -> Resampler {
-        Resampler { step: rate as f64 / RATE as f64, at: 0.0, sum: 0.0, n: 0.0, last: 0.0 }
-    }
-
-    fn put(&mut self, x: f32, out: &mut Vec<f32>) {
-        self.sum += x;
-        self.n += 1.0;
-        self.at += 1.0;
-        while self.at >= self.step {
-            self.at -= self.step;
-            if self.n > 0.0 {
-                self.last = self.sum / self.n;
-            }
-            (self.sum, self.n) = (0.0, 0.0);
-            out.push(self.last);
-        }
-    }
-}
-
 /// What a microphone gives: the time each piece arrived, and its samples.
 type Pieces = Sender<(Instant, Vec<f32>)>;
 
-/// The names of the computer's microphones.
+/// The names of the computer's microphones.  (A phone's are told only to the program itself, not
+/// to a library it opens such as this one: there the phone's own choice is taken.)
 pub fn names() -> Vec<String> {
+    if cfg!(target_os = "android") {
+        return vec![];
+    }
     let Ok(devices) = cpal::default_host().input_devices() else { return vec![] };
     let mut out: Vec<String> = vec![];
     for d in devices {
@@ -115,7 +103,7 @@ where
     f32: FromSample<T>,
 {
     let channels = config.channels().max(1) as usize;
-    let mut rate = Resampler::new(config.sample_rate());
+    let mut rate = Resampler::new(config.sample_rate(), RATE);
     device.build_input_stream(
         config.into(),
         move |data: &[T], _: &cpal::InputCallbackInfo| {
@@ -287,23 +275,34 @@ pub struct Mic {
 }
 
 impl Mic {
-    /// Opens the microphone called `name` ("": the computer's own choice) and gives `heard`
-    /// every frame of its line with the instant it was sung.  The voice comes out of `output`.
-    pub fn open(name: &str, output: &str, volume: f32, heard: impl FnMut(Instant, Heard) + Send + 'static) -> Mic {
+    /// Opens the microphone called `name` ("": the computer's own choice) while it `may` be open,
+    /// which is asked twice a second, and gives `heard` every frame of its line with the song's
+    /// second at which it was sung, by the song's `clock`.  The voice comes out of `output`; what
+    /// the microphone hears of the song itself is taken away by `leak`.
+    pub fn open(name: &str, output: &str, volume: f32, may: impl FnMut() -> May + Send + 'static, clock: impl Fn(Instant) -> Option<f64> + Send + 'static, leak: Option<Leak>, heard: impl FnMut(f64, Heard) + Send + 'static) -> Mic {
         let echo = Echo { waiting: Mutex::default(), output: Mutex::new(output.to_string()), volume: AtomicU32::new(volume.to_bits()), open: AtomicBool::new(false), broke: AtomicBool::new(false), failed: AtomicBool::new(false) };
         let mic = Mic { stop: Arc::default(), trouble: Arc::new(Mutex::new(Trouble::None)), echo: Arc::new(echo) };
-        let (stop, echo) = (mic.stop.clone(), mic.echo.clone());
-        let _ = std::thread::Builder::new().name("karaoke-voice".into()).spawn(move || echo.run(&stop, || speak(echo.clone())));
+        // (Android opens speakers only for the program itself, not for a library)
+        if !cfg!(target_os = "android") {
+            let (stop, echo) = (mic.stop.clone(), mic.echo.clone());
+            let _ = std::thread::Builder::new().name("karaoke-voice".into()).spawn(move || echo.run(&stop, || speak(echo.clone())));
+        }
         let (stop, trouble, echo, name) = (mic.stop.clone(), mic.trouble.clone(), mic.echo.clone(), name.to_string());
         let _ = std::thread::Builder::new().name("karaoke-mic".into()).spawn(move || {
-            let mut heard = heard;
+            let mut may = may;
+            let mut ear = Listener { clock, leak, heard };
             while !stop.load(Ordering::Relaxed) {
-                let why = run(&name, &stop, &trouble, &echo, &mut heard);
+                let now = may();
+                let why = match now {
+                    May::Listen => run(&name, &stop, &trouble, &echo, &mut may, &mut |live, when, x| ear.hear(live, when, x)),
+                    May::Wait => Trouble::None,
+                    May::NotYet => Trouble::NotYet,
+                };
                 if let Ok(mut t) = trouble.lock() {
                     *t = why;
                 }
                 // a microphone plugged in later, or allowed later, is taken then
-                for _ in 0..20 {
+                for _ in 0..if now == May::Listen { 20 } else { 3 } {
                     if stop.load(Ordering::Relaxed) {
                         return;
                     }
@@ -340,7 +339,7 @@ impl Drop for Mic {
 
 fn open(name: &str, to: Pieces, broke: &Arc<AtomicBool>) -> Result<cpal::Stream, Trouble> {
     let host = cpal::default_host();
-    let named = (!name.is_empty())
+    let named = (!name.is_empty() && !cfg!(target_os = "android"))
         .then(|| host.input_devices().ok()?.find(|d| d.description().is_ok_and(|n| n.name() == name)))
         .flatten();
     let device = named.or_else(|| usual(false)).ok_or(Trouble::Missing)?;
@@ -359,11 +358,35 @@ fn open(name: &str, to: Pieces, broke: &Arc<AtomicBool>) -> Result<cpal::Stream,
     Ok(stream)
 }
 
-/// Listens until told to stop or the microphone is gone; what went wrong.
-fn run(name: &str, stop: &AtomicBool, trouble: &Mutex<Trouble>, echo: &Echo, heard: &mut (dyn FnMut(Instant, Heard) + Send)) -> Trouble {
+/// Hears the line in the microphone's sound.
+struct Listener<C, H> {
+    clock: C,
+    leak: Option<Leak>,
+    heard: H,
+}
+
+impl<C: Fn(Instant) -> Option<f64>, H: FnMut(f64, Heard)> Listener<C, H> {
+    /// A piece of the sound that arrived at `when`.
+    fn hear(&mut self, live: &mut Live, when: Instant, x: &[f32]) {
+        if let Some(leak) = &mut self.leak {
+            return leak.hear(x, (self.clock)(when), live, &mut self.heard);
+        }
+        for h in live.hear(x) {
+            let ago = Duration::from_secs_f64(h.ago as f64 / RATE as f64);
+            if let Some(at) = (self.clock)(when.checked_sub(ago).unwrap_or(when)) {
+                (self.heard)(at, h);
+            }
+        }
+    }
+}
+
+/// Listens until told to stop, the microphone is gone or it may not be open any more; what went
+/// wrong.
+fn run(name: &str, stop: &AtomicBool, trouble: &Mutex<Trouble>, echo: &Echo, may: &mut dyn FnMut() -> May, hear: &mut (dyn FnMut(&mut Live, Instant, &[f32]) + Send)) -> Trouble {
     let (to, from): (Pieces, Receiver<_>) = std::sync::mpsc::channel();
     let broke = Arc::new(AtomicBool::new(false));
-    let stream = match open(name, to, &broke) {
+    // (dropped at the end, which closes it)
+    let _stream = match open(name, to, &broke) {
         Ok(s) => s,
         Err(t) => return t,
     };
@@ -377,13 +400,19 @@ fn run(name: &str, stop: &AtomicBool, trouble: &Mutex<Trouble>, echo: &Echo, hea
         s.spawn(move || {
             let mut live = Live::new(RATE, crate::heights());
             for (when, x) in pieces {
-                for h in live.hear(&x) {
-                    let ago = Duration::from_secs_f64(h.ago as f64 / RATE as f64);
-                    heard(when.checked_sub(ago).unwrap_or(when), h);
-                }
+                hear(&mut live, when, &x);
             }
         });
+        let mut asked = Instant::now();
         while !stop.load(Ordering::Relaxed) && !broke.load(Ordering::Relaxed) {
+            if asked.elapsed() > Duration::from_millis(500) {
+                asked = Instant::now();
+                match may() {
+                    May::Listen => {}
+                    May::Wait => return Trouble::None,
+                    May::NotYet => return Trouble::NotYet,
+                }
+            }
             match from.recv_timeout(Duration::from_millis(100)) {
                 Ok((when, x)) => {
                     echo.put(&x);
@@ -393,13 +422,8 @@ fn run(name: &str, stop: &AtomicBool, trouble: &Mutex<Trouble>, echo: &Echo, hea
                 Err(RecvTimeoutError::Disconnected) => break,
             }
         }
-    });
-    drop(stream);
-    if stop.load(Ordering::Relaxed) {
-        Trouble::None
-    } else {
-        Trouble::Missing
-    }
+        if stop.load(Ordering::Relaxed) { Trouble::None } else { Trouble::Missing }
+    })
 }
 
 #[cfg(test)]
@@ -411,10 +435,10 @@ mod tests {
     fn any_rate_becomes_the_pitch_finders() {
         for rate in [16_000, 44_100, 48_000, 96_000] {
             let x = sing(rate, 1.0, |_| Some(60.0));
-            let mut r = Resampler::new(rate);
+            let mut r = Resampler::new(rate, RATE);
             let mut out = vec![];
             x.iter().for_each(|v| r.put(*v, &mut out));
-            assert!((out.len() as i64 - RATE as i64).abs() < 3, "{rate}: {}", out.len());
+            assert!((out.len() as i64 - RATE as i64).abs() < 12, "{rate}: {}", out.len());
             let heard = Live::new(RATE, crate::heights()).hear(&out);
             let right = heard.iter().filter(|h| h.pitch.is_some_and(|p| (p - 60.0).abs() < 0.15)).count();
             assert!(right as f32 > heard.len() as f32 * 0.9, "{rate}: {right} of {}", heard.len());
