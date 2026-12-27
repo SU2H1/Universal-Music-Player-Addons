@@ -703,7 +703,7 @@ mod tests {
                 if said {
                     p.hint(&plan, p.t(T::MicFailed));
                 }
-                p.top(true, Some(("A", "B")), false, true);
+                p.top(true, 0, Some(("A — B", WHITE)), false, true);
                 p.steering(&crate::look::Steering { playing: true, at: 3.0, duration: 200.0, seeking: None, key: -2, keys: 6, vocals: if natural { 100.0 } else { 0.0 }, natural });
                 p.skipping();
                 let (x, y, w1, h1) = area;

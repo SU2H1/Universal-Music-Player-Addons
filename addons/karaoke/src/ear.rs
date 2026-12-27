@@ -4,9 +4,11 @@
 //! uses them.  data/ear.bin holds the weights as the player's mood analysis has them (one byte
 //! each, batch normalisation folded in) and, after them, those three sounds' own (prepare.py).
 
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Mutex;
 
 use realfft::{RealFftPlanner, RealToComplex};
+
+use crate::work::Work;
 
 /// The network hears mono sound at this rate.
 pub const RATE: u32 = 16_000;
@@ -20,6 +22,8 @@ const BANDS: usize = 64;
 const LOOK: usize = WINDOW + (FRAMES - 1) * HOP;
 /// Spectra between two looks (0.48 s).
 const NEXT: usize = 48;
+/// The looks one thread takes at a time.
+const PART: usize = 64;
 const SIZE: usize = 1024;
 const MAGIC: &[u8] = b"UMPMOOD1";
 /// (stride, output channels) of the 13 pairs of a depthwise and a pointwise convolution after
@@ -215,37 +219,34 @@ impl Ear {
         Heard { singing: next(), instrument: next(), song: next() }
     }
 
-    /// What is heard in `x` (at `RATE`) for each look, on `threads` threads (`at()` tells the
-    /// look for a moment).  Empty when `stop` was set, and for a sound shorter than one look.
-    pub fn listen(&self, x: &[f32], threads: usize, stop: &AtomicBool) -> Vec<Heard> {
+    /// What is heard in `x` (at `RATE`) for each look (`at()` tells the look for a moment).  Empty
+    /// when it was stopped, and for a sound shorter than one look.
+    pub fn listen(&self, x: &[f32], work: &Work) -> Vec<Heard> {
         if x.len() < LOOK {
             return vec![];
         }
         let looks = (x.len() - LOOK) / (NEXT * HOP) + 1;
-        let share = looks.div_ceil(threads.max(1));
         let fft = RealFftPlanner::<f32>::new().plan_fft_forward(FFT);
         let mut out = vec![Heard::default(); looks];
-        std::thread::scope(|s| {
-            for (part, out) in out.chunks_mut(share).enumerate() {
-                let fft = &fft;
-                s.spawn(move || {
-                    let mut bands: Vec<f32> = Vec::with_capacity(FRAMES * BANDS);
-                    for (i, o) in out.iter_mut().enumerate() {
-                        if stop.load(Ordering::Relaxed) {
-                            return;
-                        }
-                        // (half of a look's spectra are the last look's)
-                        let first = (part * share + i) * NEXT;
-                        bands.drain(..(NEXT * BANDS).min(bands.len()));
-                        for f in first + bands.len() / BANDS..first + FRAMES {
-                            self.spectrum(x, f, fft.as_ref(), &mut bands);
-                        }
-                        *o = self.look(&bands);
-                    }
-                });
+        let parts: Vec<Mutex<&mut [Heard]>> = out.chunks_mut(PART).map(Mutex::new).collect();
+        work.share(parts.len(), |part| {
+            let Ok(mut out) = parts[part].lock() else { return };
+            let mut bands: Vec<f32> = Vec::with_capacity(FRAMES * BANDS);
+            for (i, o) in out.iter_mut().enumerate() {
+                if work.stopped() {
+                    return;
+                }
+                // (half of a look's spectra are the last look's)
+                let first = (part * PART + i) * NEXT;
+                bands.drain(..(NEXT * BANDS).min(bands.len()));
+                for f in first + bands.len() / BANDS..first + FRAMES {
+                    self.spectrum(x, f, fft.as_ref(), &mut bands);
+                }
+                *o = self.look(&bands);
             }
         });
-        if stop.load(Ordering::Relaxed) {
+        drop(parts);
+        if work.stopped() {
             out.clear();
         }
         out
@@ -281,16 +282,19 @@ mod tests {
                 (tone + if i / 2000 % 2 == 1 { 0.05 * (noise as f64 / (1u64 << 31) as f64 - 0.5) } else { 0.0 }) as f32
             })
             .collect();
-        let heard = ear.listen(&x, 3, &AtomicBool::new(false));
+        let heard = ear.listen(&x, &Work::default());
         assert_eq!(heard.len(), 1);
         let h = heard[0];
         for (got, want) in [(h.singing, -16.12), (h.instrument, -4.11), (h.song, -19.94)] {
             assert!((got - want).abs() < 1.0, "{h:?}");
         }
-        assert!(ear.listen(&x, 3, &AtomicBool::new(true)).is_empty());
-        // the same second twice: three looks, shared between threads or not
-        let twice = [x.clone(), x].concat();
-        assert_eq!(ear.listen(&twice, 3, &AtomicBool::new(false)), ear.listen(&twice, 1, &AtomicBool::new(false)));
+        let stopped = Work::default();
+        stopped.stop();
+        assert!(ear.listen(&x, &stopped).is_empty());
+        // the same second over and over: every other look is the same one, also where a part begins
+        let heard = ear.listen(&x[..2 * NEXT * HOP].repeat(PART), &Work::default());
+        assert_eq!(heard.len(), 2 * PART - 2);
+        assert!(heard[0] != heard[1] && heard.iter().enumerate().all(|(i, l)| *l == heard[i % 2]));
     }
 
     #[test]

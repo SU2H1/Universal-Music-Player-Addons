@@ -1,21 +1,28 @@
 //! Karaoke's own screens around the singing (`screen`): the bar at the top with the way back to
 //! the player, the list of songs to choose from, the buttons and sliders below the lyrics, the
-//! panel for the microphone and the background, and the buttons under the score.  The player
-//! draws them as shapes and says what the user did with them (`docs/components.md` there).
+//! panels for the microphone and the background, the reservations and the scores, and the buttons
+//! under the score.  The player draws them as shapes and says what the user did with them
+//! (`docs/components.md` there).  (`remote.rs`: the same for a phone or another computer.)
 
 use ump_addon::json::{obj, Value};
 
+use crate::queue::Reserved;
 use crate::scores::{best, Score};
 use crate::screen::{num, s, Area, Beside, Paint, GOOD, SOFT, WHITE};
 use crate::text::{text, T};
 
-const PILL: &str = "#ffffff1f";
-const DARK: &str = "#141830";
-const CARD: &str = "#ffffff14";
-const SHEET: &str = "#10162c";
-/// The most devices and scores shown without scrolling.
+pub(crate) const PILL: &str = "#ffffff1f";
+pub(crate) const DARK: &str = "#141830";
+pub(crate) const CARD: &str = "#ffffff14";
+pub(crate) const SHEET: &str = "#10162c";
+/// What is switched on, or chosen.
+pub(crate) const ON: &str = "#2f9bff70";
+/// What cannot be used now: its shape and its letters.
+pub(crate) const OFF: (&str, &str) = ("#ffffff0c", "#ffffff50");
+/// The most devices, scores and reservations shown without scrolling.
 const MICS: usize = 4;
 const SCORES: usize = 8;
+const RESERVED: usize = 7;
 
 /// A song in the list, as the player gives it.
 #[derive(Clone, Debug, Default, PartialEq)]
@@ -46,6 +53,16 @@ impl Entry {
     pub fn scores_key(&self) -> String {
         self.key().replacen("song", "scores", 1)
     }
+
+    /// The key of the button that reserves it, or takes the reservation back.
+    pub fn reserve_key(&self) -> String {
+        self.key().replacen("song", "reserve", 1)
+    }
+
+    /// The song and who sings it, on one line.
+    pub fn name(&self) -> String {
+        if self.artist.is_empty() { self.title.clone() } else { format!("{} — {}", self.title, self.artist) }
+    }
 }
 
 /// The songs the player found for `query`: `list` begins at the one numbered `from`.
@@ -60,6 +77,11 @@ impl Found {
     pub fn read(v: &Value) -> Found {
         let whole = |k: &str| v.get(k).and_then(Value::as_f64).unwrap_or(0.0).max(0.0) as usize;
         Found { from: whole("from"), total: whole("total"), list: v.get("list").map(|l| l.as_array().iter().map(Entry::read).collect()).unwrap_or_default() }
+    }
+
+    /// The song one of whose buttons has the key `key`, as `of` names it.
+    pub fn song(&self, key: &str, of: fn(&Entry) -> String) -> Option<&Entry> {
+        self.list.iter().find(|e| of(e) == key)
     }
 }
 
@@ -120,13 +142,13 @@ pub fn over_the_bar((w, h): (f64, f64), there: bool) -> f64 {
 }
 
 /// A minute and seconds.
-fn clock(second: f64) -> String {
+pub(crate) fn clock(second: f64) -> String {
     let t = second.max(0.0).round() as u64;
     format!("{}:{:02}", t / 60, t % 60)
 }
 
 #[derive(Clone, Copy)]
-enum Icon {
+pub(crate) enum Icon {
     Back,
     List,
     Again,
@@ -139,6 +161,9 @@ enum Icon {
     Search,
     Cross,
     Podium,
+    Plus,
+    Up,
+    Queue,
 }
 
 /// What the bar below the lyrics shows.
@@ -176,7 +201,7 @@ impl Paint {
     }
 
     /// A part of the picture that can be clicked.
-    fn button(&mut self, key: &str, (x, y, w, h): Area, round: f64, fill: Option<&str>, tip: &str) {
+    pub(crate) fn button(&mut self, key: &str, (x, y, w, h): Area, round: f64, fill: Option<&str>, tip: &str) {
         let mut v = vec![
             ("kind", s("button")),
             ("key", s(key)),
@@ -192,31 +217,39 @@ impl Paint {
     }
 
     /// A round-ended button with a picture and a name.
-    fn pill(&mut self, key: &str, (x, y, w, h): Area, icon: Icon, name: T, first: bool) {
+    pub(crate) fn pill(&mut self, key: &str, area: Area, icon: Icon, name: T, first: bool) {
+        self.pill_of(key, area, icon, self.t(name), first);
+    }
+
+    pub(crate) fn pill_of(&mut self, key: &str, (x, y, w, h): Area, icon: Icon, name: &str, first: bool) {
         let (fill, color) = if first { (GOOD, DARK) } else { (PILL, WHITE) };
         self.button(key, (x, y, w, h), h / 2.0, Some(fill), "");
+        self.signed((x, y, w, h), icon, name, color);
+    }
+
+    /// The picture and the name of such a button, in the middle together.
+    pub(crate) fn signed(&mut self, (x, y, w, h): Area, icon: Icon, name: &str, color: &str) {
         let (size, words) = (h * 0.4, h * 0.38);
-        // the picture and the name stand in the middle together
-        let long = wide(self.t(name), words).min(w - h * 1.2);
+        let long = wide(name, words).min(w - h * 1.2);
         let left = x + (w - long - size - h * 0.22) / 2.0;
         self.sign(icon, (left, y + (h - size) / 2.0, size, size), color);
-        self.text_in(left + size + h * 0.22, y + h / 2.0, w - h * 1.1, words, "left", color, self.t(name));
+        self.text_in(left + size + h * 0.22, y + h / 2.0, w - h * 1.1, words, "left", color, name);
     }
 
     /// A round button with only a picture.
-    fn round(&mut self, key: &str, (x, y, d): (f64, f64, f64), icon: Icon, tip: T, first: bool) {
+    pub(crate) fn round(&mut self, key: &str, (x, y, d): (f64, f64, f64), icon: Icon, tip: T, first: bool) {
         let (fill, color) = if first { (GOOD, DARK) } else { (PILL, WHITE) };
         self.button(key, (x, y, d, d), d / 2.0, Some(fill), self.t(tip));
         self.sign(icon, (x + d * 0.3, y + d * 0.3, d * 0.4, d * 0.4), color);
     }
 
     /// The little switch in a button: `x` is its left side, `y` its middle.
-    fn switch(&mut self, (x, y): (f64, f64), u: f64, on: bool) {
+    pub(crate) fn switch(&mut self, (x, y): (f64, f64), u: f64, on: bool) {
         self.rect((x, y - 10.0 * u, 38.0 * u, 20.0 * u), 10.0 * u, if on { GOOD } else { "#ffffff38" });
         self.circle(x + if on { 28.0 } else { 10.0 } * u, y, 7.0 * u, if on { DARK } else { WHITE });
     }
 
-    fn slider(&mut self, key: &str, (x, y, w, h): Area, value: f64, fill: &str, tip: T) {
+    pub(crate) fn slider(&mut self, key: &str, (x, y, w, h): Area, value: f64, fill: &str, tip: T) {
         self.shapes.push(obj(vec![
             ("kind", s("slider")),
             ("key", s(key)),
@@ -237,14 +270,31 @@ impl Paint {
     }
 
     /// A line of text that ends with … where it is too long.
-    fn line(&mut self, (x, y, wide): (f64, f64, f64), size: f64, align: &str, color: &str, text: &str) {
+    pub(crate) fn line(&mut self, (x, y, wide): (f64, f64, f64), size: f64, align: &str, color: &str, text: &str) {
         self.text_in(x, y, wide, size, align, color, text);
         if let Some(Value::Obj(v)) = self.shapes.last_mut() {
             v.push(("cut".into(), true.into()));
         }
     }
 
-    fn sign(&mut self, icon: Icon, (x, y, w, h): Area, color: &str) {
+    /// What `draw` puts on the picture from (0, 0) on, in a part that scrolls.
+    pub(crate) fn scrolled(&mut self, key: &str, (x, y, w, h): Area, long: f64, draw: impl FnOnce(&mut Paint)) {
+        let outer = std::mem::take(&mut self.shapes);
+        draw(self);
+        let inner = std::mem::replace(&mut self.shapes, outer);
+        self.shapes.push(obj(vec![
+            ("kind", s("scroll")),
+            ("key", s(key)),
+            ("x", num(x)),
+            ("y", num(y)),
+            ("w", num(w)),
+            ("h", num(h)),
+            ("long", num(long)),
+            ("shapes", Value::Arr(inner)),
+        ]));
+    }
+
+    pub(crate) fn sign(&mut self, icon: Icon, (x, y, w, h): Area, color: &str) {
         let at = |points: &[(f64, f64)]| points.iter().map(|p| (x + p.0 * w, y + p.1 * h)).collect::<Vec<_>>();
         let thick = (h * 0.13).max(1.5);
         let mut lines: Vec<Vec<(f64, f64)>> = vec![];
@@ -295,6 +345,12 @@ impl Paint {
                 }
             }
             Icon::Cross => lines = vec![at(&[(0.05, 0.05), (0.95, 0.95)]), at(&[(0.95, 0.05), (0.05, 0.95)])],
+            Icon::Plus => lines = vec![at(&[(0.5, 0.0), (0.5, 1.0)]), at(&[(0.0, 0.5), (1.0, 0.5)])],
+            Icon::Up => lines = vec![at(&[(0.5, 1.0), (0.5, 0.03)]), at(&[(0.1, 0.42), (0.5, 0.0), (0.9, 0.42)])],
+            Icon::Queue => {
+                lines = vec![at(&[(0.0, 0.12), (1.0, 0.12)]), at(&[(0.0, 0.48), (0.75, 0.48)]), at(&[(0.0, 0.84), (0.4, 0.84)])];
+                lines.extend([at(&[(0.76, 0.62), (0.76, 1.08)]), at(&[(0.53, 0.85), (0.99, 0.85)])]);
+            }
         }
         for l in lines {
             self.path(&l, color, thick);
@@ -310,10 +366,11 @@ impl Paint {
         }
     }
 
-    /// The bar at the top: `left` is a button's key and name (None: the name of the add-on),
-    /// then the song, and on the right full screen and the way back to the player. `bright`: a
-    /// picture or a video lies behind it, which can be as bright as the letters.
-    pub fn top(&mut self, choose: bool, song: Option<(&str, &str)>, full: bool, bright: bool) {
+    /// The bar at the top: the way to the list of songs (or, on it, the name of the add-on) and to
+    /// the `reserved` songs, then what there is to `say` and in which colour (the song that is
+    /// sung, or the next one), and on the right full screen and the way back to the player.
+    /// `bright`: a picture or a video lies behind it, which can be as bright as the letters.
+    pub fn top(&mut self, choose: bool, reserved: usize, say: Option<(&str, &str)>, full: bool, bright: bool) {
         let u = self.whole();
         let w = self.full.0;
         let (y, tall) = (10.0 * u, 40.0 * u);
@@ -327,17 +384,19 @@ impl Paint {
             self.sign(Icon::Mic, (39.0 * u, y + 10.0 * u, 18.0 * u, 18.0 * u), DARK);
             self.text(80.0 * u, y + tall / 2.0, 24.0 * u, "left", WHITE, self.t(T::Name));
         }
+        let name = self.t(T::Reservations);
+        let name = if reserved > 0 { format!("{name} · {reserved}") } else { name.to_string() };
+        self.pill_of("reservations", (228.0 * u, y, 176.0 * u, tall), Icon::Queue, &name, false);
         self.pill("close", (w - 248.0 * u, y, 220.0 * u, tall), Icon::Back, T::ToPlayer, false);
         self.round("full", (w - 300.0 * u, y, tall), Icon::Full(full), if full { T::LeaveFull } else { T::Full }, false);
-        if let Some((title, artist)) = song {
-            let name = if artist.is_empty() { title.to_string() } else { format!("{title} — {artist}") };
-            self.line((w / 2.0, y + tall / 2.0, w - 640.0 * u), 19.0 * u, "center", WHITE, &name);
+        if let Some((words, color)) = say {
+            self.line((w / 2.0, y + tall / 2.0, w - 836.0 * u), 19.0 * u, "center", color, words);
         }
     }
 
     /// The list of songs with its search box; `waiting`: the song below it with the key and the
-    /// name of its button; `scores`: those of a song.
-    pub fn choice<'a>(&mut self, grid: &Grid, query: &str, found: Option<&Found>, waiting: Option<(&Entry, &str, T)>, scores: &dyn Fn(&Entry) -> Vec<&'a Score>) {
+    /// name of its button; `of`: a song's scores, and its place among the reserved ones.
+    pub fn choice<'a>(&mut self, grid: &Grid, query: &str, found: Option<&Found>, waiting: Option<(&Entry, &str, T)>, of: &dyn Fn(&Entry) -> (Vec<&'a Score>, Option<usize>)) {
         self.hall();
         let u = self.whole();
         let (w, h) = self.full;
@@ -369,27 +428,17 @@ impl Paint {
             if found.total == 0 {
                 self.text(w / 2.0, h * 0.5, 20.0 * u, "center", SOFT, self.t(if query.trim().is_empty() { T::NoSongs } else { T::NoMatch }));
             }
-            let (ax, ay, aw, ah) = grid.area;
-            let outer = std::mem::take(&mut self.shapes);
             // (the bar that scrolls is in the margin on the right)
             let each = (w - 56.0 * u + 12.0 * u) / grid.columns as f64;
-            for (i, song) in found.list.iter().enumerate() {
-                let i = found.from + i;
-                let at = ((i % grid.columns) as f64 * each, (i / grid.columns) as f64 * grid.row, each - 12.0 * u, grid.row - 10.0 * u);
-                self.card(at, song, u, &scores(song));
-            }
-            let cards = std::mem::replace(&mut self.shapes, outer);
-            self.shapes.push(obj(vec![
-                ("kind", s("scroll")),
-                // (other words begin at the top again)
-                ("key", s(&list_key(query))),
-                ("x", num(ax)),
-                ("y", num(ay)),
-                ("w", num(aw)),
-                ("h", num(ah)),
-                ("long", num(grid.long(found.total))),
-                ("shapes", Value::Arr(cards)),
-            ]));
+            // (other words begin at the top again)
+            self.scrolled(&list_key(query), grid.area, grid.long(found.total), |p| {
+                for (i, song) in found.list.iter().enumerate() {
+                    let i = found.from + i;
+                    let at = ((i % grid.columns) as f64 * each, (i / grid.columns) as f64 * grid.row, each - 12.0 * u, grid.row - 10.0 * u);
+                    let (scores, place) = of(song);
+                    p.card(at, song, u, &scores, place);
+                }
+            });
         }
         if let Some((song, key, name)) = waiting {
             let y = h - STRIP * u;
@@ -402,16 +451,22 @@ impl Paint {
         }
     }
 
-    fn card(&mut self, (x, y, w, h): Area, song: &Entry, u: f64, scores: &[&Score]) {
+    /// `place`: the song's place among the reserved ones.
+    fn card(&mut self, (x, y, w, h): Area, song: &Entry, u: f64, scores: &[&Score], place: Option<usize>) {
         self.button(&song.key(), (x, y, w, h), 12.0 * u, Some(CARD), "");
         let pad = 8.0 * u;
         self.cover((x + pad, y + pad, h - 2.0 * pad), 7.0 * u, &song.path);
+        let at = (x + w - 122.0 * u, y + (h - 36.0 * u) / 2.0, 106.0 * u, 36.0 * u);
+        let (fill, tip) = if place.is_some() { (ON, self.t(T::TakeBack)) } else { (PILL, "") };
+        self.button(&song.reserve_key(), at, at.3 / 2.0, Some(fill), tip);
+        let words = place.map_or(self.t(T::Reserve).to_string(), |n| format!("{} · {n}", self.t(T::Reserved)));
+        self.text_in(at.0 + at.2 / 2.0, y + h / 2.0, at.2 - 14.0 * u, 15.0 * u, "center", WHITE, &words);
         let left = x + h + 4.0 * u;
+        let right = at.0 - 14.0 * u;
         let (long, tall) = (118.0 * u, 28.0 * u);
-        let room = w - h - if scores.is_empty() { 80.0 * u } else { long + 30.0 * u };
+        let room = right - left - if scores.is_empty() { 54.0 * u } else { long + 8.0 * u };
         self.line((left, y + h * 0.35, room), 18.0 * u, "left", WHITE, &song.title);
         self.line((left, y + h * 0.7, room), 14.0 * u, "left", SOFT, &song.artist);
-        let right = x + w - 16.0 * u;
         if scores.is_empty() {
             self.text(right, y + h / 2.0, 14.0 * u, "right", SOFT, &clock(song.duration));
             return;
@@ -466,9 +521,9 @@ impl Paint {
             if on {
                 self.button(key, r, 18.0 * u, Some(PILL), self.t(if sign == "+" { T::KeyUp } else { T::KeyDown }));
             } else {
-                self.rect(r, 18.0 * u, "#ffffff0c");
+                self.rect(r, 18.0 * u, OFF.0);
             }
-            self.text(x + 18.0 * u, half, 22.0 * u, "center", if on { WHITE } else { "#ffffff50" }, sign);
+            self.text(x + 18.0 * u, half, 22.0 * u, "center", if on { WHITE } else { OFF.1 }, sign);
         }
         let shown = if b.key == 0 { "0".to_string() } else { format!("{:+}", b.key) };
         if b.key != 0 {
@@ -478,7 +533,7 @@ impl Paint {
         // the song's own singer: on or off, and how loud
         let x = mid + 466.0 * u;
         let on = b.vocals > 0.0;
-        self.button("singer", (x, y, 200.0 * u, tall), tall / 2.0, Some(if on { "#2f9bff70" } else { PILL }), self.t(if on { T::SingerOff } else { T::SingerOn }));
+        self.button("singer", (x, y, 200.0 * u, tall), tall / 2.0, Some(if on { ON } else { PILL }), self.t(if on { T::SingerOff } else { T::SingerOn }));
         self.text_in(x + 18.0 * u, half, 122.0 * u, 16.0 * u, "left", WHITE, self.t(T::Singer));
         self.switch((x + 148.0 * u, half), u, on);
         // (over the key, and only while there is a voice in another key)
@@ -503,18 +558,64 @@ impl Paint {
         self.pill("skip", ((w - wide) / 2.0, h - BOTTOM * u - tall - 22.0 * u, wide, tall), Icon::Next, T::Skip, true);
     }
 
-    /// The buttons under the score; `next`: another song follows, `scores`: there are some to look at.
-    pub fn after(&mut self, next: bool, scores: bool) {
+    /// The buttons under the score; `next`: another song follows (and in how many seconds, when it
+    /// begins by itself), `scores`: there are some to look at.
+    pub fn after(&mut self, next: Option<Option<f64>>, scores: bool) {
         let u = self.whole();
         let (w, h) = self.full;
         let (y, wide, tall, gap) = (h - 78.0 * u, 240.0 * u, 54.0 * u, 16.0 * u);
-        let all = [("again", Icon::Again, T::Again, true), ("next", Icon::Next, T::Next, next), ("choose", Icon::List, T::Another, true), ("scores", Icon::Podium, T::Scores, scores)];
+        let all = [("again", Icon::Again, T::Again, true), ("next", Icon::Next, T::Next, next.is_some()), ("choose", Icon::List, T::Another, true), ("scores", Icon::Podium, T::Scores, scores)];
         let buttons: Vec<_> = all.into_iter().filter(|b| b.3).collect();
         let n = buttons.len() as f64;
         let left = (w - n * wide - (n - 1.0) * gap) / 2.0;
+        // (what happens by itself is the first choice)
+        let first = if next.flatten().is_some() { "next" } else { "again" };
         for (i, (key, icon, name, _)) in buttons.iter().enumerate() {
-            self.pill(key, (left + i as f64 * (wide + gap), y, wide, tall), *icon, *name, i == 0);
+            let left_s = next.flatten().filter(|_| *key == "next");
+            let name = self.next_name(*name, left_s);
+            self.pill_of(key, (left + i as f64 * (wide + gap), y, wide, tall), *icon, &name, *key == first);
         }
+    }
+
+    /// The name of a button for what also begins by itself in so many seconds.
+    pub(crate) fn next_name(&self, name: T, seconds: Option<f64>) -> String {
+        seconds.map_or(self.t(name).to_string(), |s| format!("{} · {:.0}", self.t(name), s.ceil()))
+    }
+
+    /// The reserved songs in a panel, in the order they are sung; a click beside it closes it.
+    /// `scrolled`: how far down the list is.
+    pub fn reservations(&mut self, all: &[Reserved], scrolled: f64) {
+        let u = self.whole();
+        let row = 62.0 * u;
+        let tall = all.len().clamp(2, RESERVED) as f64 * row;
+        let (x, y) = self.sheet("queue", 780.0 * u, 122.0 * u + tall);
+        let (left, room) = (x + 28.0 * u, 724.0 * u);
+        self.text(left, y + 36.0 * u, 22.0 * u, "left", WHITE, self.t(T::Reservations));
+        self.text_in(left, y + 68.0 * u, room - 50.0 * u, 15.0 * u, "left", SOFT, self.t(T::HowReserved));
+        if all.is_empty() {
+            self.text(x + 390.0 * u, y + 94.0 * u + tall / 2.0, 19.0 * u, "center", SOFT, self.t(T::NoneReserved));
+            return;
+        }
+        let r = (left + room - 224.0 * u, y + 18.0 * u, 160.0 * u, 36.0 * u);
+        self.button("queue-clear", r, 18.0 * u, Some(PILL), "");
+        self.text_in(r.0 + r.2 / 2.0, r.1 + r.3 / 2.0, r.2 - 20.0 * u, 15.0 * u, "center", WHITE, self.t(T::RemoveAll));
+        // (only what is in sight of a long list, and a panel more on both sides)
+        let first = ((scrolled / row).max(0.0) as usize).saturating_sub(RESERVED);
+        self.scrolled("reserved", (left, y + 94.0 * u, room + 18.0 * u, tall), all.len() as f64 * row - 6.0 * u, |p| {
+            for (i, r) in all.iter().enumerate().skip(first).take(RESERVED * 3 + 1) {
+                let (y, wide, tall) = (i as f64 * row, room, row - 6.0 * u);
+                let half = y + tall / 2.0;
+                p.rect((0.0, y, wide, tall), 10.0 * u, CARD);
+                p.text(26.0 * u, half, 19.0 * u, "center", if i == 0 { GOOD } else { WHITE }, &(i + 1).to_string());
+                p.cover((52.0 * u, y + 7.0 * u, tall - 14.0 * u), 6.0 * u, &r.song.path);
+                p.line((106.0 * u, y + tall * 0.33, wide - 210.0 * u), 17.0 * u, "left", WHITE, &r.song.title);
+                p.line((106.0 * u, y + tall * 0.7, wide - 210.0 * u), 14.0 * u, "left", SOFT, &r.under());
+                if i > 0 {
+                    p.round(&format!("lift:{}", r.id), (wide - 94.0 * u, half - 18.0 * u, 36.0 * u), Icon::Up, T::MoveUp, false);
+                }
+                p.round(&format!("drop:{}", r.id), (wide - 48.0 * u, half - 18.0 * u, 36.0 * u), Icon::Cross, T::TakeBack, false);
+            }
+        });
     }
 
     /// A song's scores in a panel, the newest first; a click beside it closes it.
@@ -525,47 +626,36 @@ impl Paint {
         let (x, y) = self.sheet("scores", 660.0 * u, 122.0 * u + tall);
         let (left, room) = (x + 28.0 * u, 604.0 * u);
         self.text(left, y + 36.0 * u, 22.0 * u, "left", WHITE, self.t(T::Scores));
-        let name = if song.artist.is_empty() { song.title.clone() } else { format!("{} — {}", song.title, song.artist) };
-        self.line((left, y + 68.0 * u, room - 50.0 * u), 15.0 * u, "left", SOFT, &name);
+        self.line((left, y + 68.0 * u, room - 50.0 * u), 15.0 * u, "left", SOFT, &song.name());
         let top = best(all);
         // (it may be far down in the list)
         if let Some(b) = top {
             self.text(left + room - 56.0 * u, y + 36.0 * u, 18.0 * u, "right", GOOD, &format!("{} {:.3}", self.t(T::Best), b.points));
         }
-        let outer = std::mem::take(&mut self.shapes);
-        for (i, score) in all.iter().rev().enumerate() {
-            let (y, wide) = (i as f64 * row, room - 14.0 * u);
-            let half = y + (row - 6.0 * u) / 2.0;
-            let first = top.is_some_and(|t| std::ptr::eq(t, *score));
-            self.rect((0.0, y, wide, row - 6.0 * u), 10.0 * u, if first { "#ffd84a24" } else { CARD });
-            let (day, hour) = score.moment(self.ja);
-            self.text(16.0 * u, half, 16.0 * u, "left", WHITE, &day);
-            self.text(172.0 * u, half, 15.0 * u, "left", SOFT, &hour);
-            let mut more = vec![];
-            if let Some(at) = score.until {
-                more.push(self.t(T::Until).replace("{}", &clock(at)));
+        self.scrolled(&format!("{}-list", song.scores_key()), (left, y + 94.0 * u, room, tall), all.len() as f64 * row - 6.0 * u, |p| {
+            for (i, score) in all.iter().rev().enumerate() {
+                let (y, wide) = (i as f64 * row, room - 14.0 * u);
+                let half = y + (row - 6.0 * u) / 2.0;
+                let first = top.is_some_and(|t| std::ptr::eq(t, *score));
+                p.rect((0.0, y, wide, row - 6.0 * u), 10.0 * u, if first { "#ffd84a24" } else { CARD });
+                let (day, hour) = score.moment(p.ja);
+                p.text(16.0 * u, half, 16.0 * u, "left", WHITE, &day);
+                p.text(172.0 * u, half, 15.0 * u, "left", SOFT, &hour);
+                let mut more = vec![];
+                if let Some(at) = score.until {
+                    more.push(p.t(T::Until).replace("{}", &clock(at)));
+                }
+                if score.key != 0 {
+                    more.push(format!("{} {:+}", p.t(T::Key), score.key));
+                }
+                p.line((238.0 * u, half, 180.0 * u), 14.0 * u, "left", SOFT, &more.join(" · "));
+                let color = if first { GOOD } else { WHITE };
+                if first {
+                    p.text(wide - 104.0 * u, half, 14.0 * u, "right", color, p.t(T::Best));
+                }
+                p.text(wide - 16.0 * u, half, 20.0 * u, "right", color, &format!("{:.3}", score.points));
             }
-            if score.key != 0 {
-                more.push(format!("{} {:+}", self.t(T::Key), score.key));
-            }
-            self.line((238.0 * u, half, 180.0 * u), 14.0 * u, "left", SOFT, &more.join(" · "));
-            let color = if first { GOOD } else { WHITE };
-            if first {
-                self.text(wide - 104.0 * u, half, 14.0 * u, "right", color, self.t(T::Best));
-            }
-            self.text(wide - 16.0 * u, half, 20.0 * u, "right", color, &format!("{:.3}", score.points));
-        }
-        let rows = std::mem::replace(&mut self.shapes, outer);
-        self.shapes.push(obj(vec![
-            ("kind", s("scroll")),
-            ("key", s(&format!("{}-list", song.scores_key()))),
-            ("x", num(left)),
-            ("y", num(y + 94.0 * u)),
-            ("w", num(room)),
-            ("h", num(tall)),
-            ("long", num(all.len() as f64 * row - 6.0 * u)),
-            ("shapes", Value::Arr(rows)),
-        ]));
+        });
     }
 
     /// A panel in the middle over a darker screen, with a cross to close it: where it begins.
@@ -640,27 +730,17 @@ impl Paint {
     /// A list of devices to choose from, the computer's own choice first.
     fn names(&mut self, key: &str, each: &str, (x, y, w, h): Area, row: f64, names: &[String], chosen: &str, own: T) {
         let u = row / 46.0;
-        let outer = std::mem::take(&mut self.shapes);
-        for i in 0..=names.len() {
-            let name = i.checked_sub(1).map_or("", |i| names[i].as_str());
-            let on = name == chosen;
-            let r = (0.0, i as f64 * row, w - 14.0 * u, row - 6.0 * u);
-            self.button(&format!("{each}:{i}"), r, 10.0 * u, Some(if on { "#2f9bff50" } else { CARD }), "");
-            let half = r.1 + r.3 / 2.0;
-            self.circle(20.0 * u, half, 7.0 * u, if on { GOOD } else { "#ffffff30" });
-            self.line((40.0 * u, half, r.2 - 56.0 * u), 16.0 * u, "left", WHITE, if i == 0 { self.t(own) } else { name });
-        }
-        let names_drawn = std::mem::replace(&mut self.shapes, outer);
-        self.shapes.push(obj(vec![
-            ("kind", s("scroll")),
-            ("key", s(key)),
-            ("x", num(x)),
-            ("y", num(y)),
-            ("w", num(w)),
-            ("h", num(h)),
-            ("long", num((names.len() + 1) as f64 * row - 6.0 * u)),
-            ("shapes", Value::Arr(names_drawn)),
-        ]));
+        self.scrolled(key, (x, y, w, h), (names.len() + 1) as f64 * row - 6.0 * u, |p| {
+            for i in 0..=names.len() {
+                let name = i.checked_sub(1).map_or("", |i| names[i].as_str());
+                let on = name == chosen;
+                let r = (0.0, i as f64 * row, w - 14.0 * u, row - 6.0 * u);
+                p.button(&format!("{each}:{i}"), r, 10.0 * u, Some(if on { "#2f9bff50" } else { CARD }), "");
+                let half = r.1 + r.3 / 2.0;
+                p.circle(20.0 * u, half, 7.0 * u, if on { GOOD } else { "#ffffff30" });
+                p.line((40.0 * u, half, r.2 - 56.0 * u), 16.0 * u, "left", WHITE, if i == 0 { p.t(own) } else { name });
+            }
+        });
     }
 }
 
@@ -689,13 +769,21 @@ pub fn list_key(query: &str) -> String {
 }
 
 /// About how wide a text is: full-width letters are as wide as they are high.
-fn wide(text: &str, size: f64) -> f64 {
-    text.chars().map(|c| if c as u32 >= 0x2E80 { 1.0 } else { 0.47 }).sum::<f64>() * size
+pub(crate) fn wide(text: &str, size: f64) -> f64 {
+    let one = |c: char| match c {
+        '\u{2E80}'.. => 1.0,
+        ' ' | '.' | ',' | ':' | '·' | '!' | '\'' | 'i' | 'j' | 'l' | 't' | 'f' | 'I' => 0.29,
+        'm' | 'w' | 'M' | 'W' | '—' => 0.84,
+        'A'..='Z' => 0.64,
+        _ => 0.55,
+    };
+    text.chars().map(one).sum::<f64>() * size
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::queue::Queue;
 
     #[test]
     fn the_list_asks_for_a_screen_more_on_both_sides() {
@@ -718,19 +806,23 @@ mod tests {
                 let mut p = Paint::new(w, h, ja);
                 let song = Entry { path: "/m/a.flac".into(), title: "A".into(), artist: "B".into(), duration: 200.0 };
                 let sung = [Score { points: 92.431, ..Score::default() }, Score { points: 100.0, until: Some(80.0), key: -6, ..Score::default() }];
-                let of = |e: &Entry| sung.iter().filter(|_| e.title != "Song 3").collect::<Vec<_>>();
+                let of = |e: &Entry| (sung.iter().filter(|_| e.title != "Song 3").collect::<Vec<_>>(), (e.title == "Song 1").then_some(12));
                 p.choice(&Grid::new(w, h, true), "", Some(&songs(4)), Some((&song, "back", T::GoOn)), &of);
-                p.top(true, Some(("A", "B")), true, true);
+                p.top(true, 12, Some(("A — B", WHITE)), true, true);
                 p.steering(&Steering { playing: true, at: 3.0, duration: 200.0, seeking: None, key: -2, keys: 6, vocals: 100.0, natural: true });
                 p.skipping();
-                p.after(true, true);
+                p.after(Some(Some(11.2)), true);
                 let outputs = Some((&mics[..4], "")).filter(|_| w > 1000.0);
                 p.setup(&Setup { microphones: &mics, microphone: "Microphone 3", outputs, myself: 20.0, mute: ja, background: "/v/sea.mp4" });
-                // (another picture: only one panel is open at a time)
+                // (other pictures: only one panel is open at a time)
                 let mut q = Paint::new(w, h, ja);
                 q.scores(&song, &sung.iter().cycle().take(30).collect::<Vec<_>>());
+                let mut queue = Queue::default();
+                (0..40).for_each(|_| assert!(queue.add(song.clone(), "Phone", false)));
+                let mut r = Paint::new(w, h, ja);
+                r.reservations(queue.all(), 600.0);
                 let mut keys = vec![];
-                for v in p.shapes.iter().chain(q.shapes.iter().filter(|v| v.str_of("key") != "panel")) {
+                for v in p.shapes.iter().chain(q.shapes.iter().chain(&r.shapes).filter(|v| v.str_of("key") != "panel")) {
                     if !matches!(v.str_of("kind"), "button" | "slider" | "field" | "scroll") {
                         continue;
                     }
@@ -741,7 +833,7 @@ mod tests {
                     assert!(!keys.contains(&key) || key == "choose" || key == "again", "{key} is there twice");
                     keys.push(key);
                 }
-                for key in ["query", "songs:", "back", "choose", "full", "close", "seek", "play", "again", "down", "keep", "up", "singer", "vocals", "natural", "setup", "finish", "skip", "next", "scores", "scores-close", "microphones", "myself", "background", "cover"] {
+                for key in ["query", "songs:", "back", "choose", "full", "close", "seek", "play", "again", "down", "keep", "up", "singer", "vocals", "natural", "setup", "finish", "skip", "next", "scores", "scores-close", "microphones", "myself", "background", "cover", "reservations", "reserved", "queue-clear", "queue-close"] {
                     assert!(keys.iter().any(|k| k == key), "{key} is there: {keys:?}");
                 }
                 assert!(keys.contains(&format!("{}-list", song.scores_key())), "{keys:?}");
@@ -758,7 +850,7 @@ mod tests {
     fn the_search_box_says_what_it_is_for_until_something_is_typed() {
         let told = |query: &str| {
             let mut p = Paint::new(1280.0, 800.0, false);
-            p.choice(&Grid::new(1280.0, 800.0, false), query, None, None, &|_| vec![]);
+            p.choice(&Grid::new(1280.0, 800.0, false), query, None, None, &|_| (vec![], None));
             // (not as the player's own hint, which can be dark on dark)
             assert!(p.shapes.iter().all(|v| v.get("hint").is_none()));
             texts(&p.shapes)
@@ -772,15 +864,15 @@ mod tests {
         let of = |points: f64, until: Option<f64>| Score { points, until, ..Score::default() };
         let all = [of(90.233, None), of(98.0, Some(80.0)), of(88.12, None)];
         let song = Entry { path: "/m/a.flac".into(), title: "A".into(), duration: 200.0, ..Entry::default() };
-        let card = |scores: &[&Score]| {
+        let card = |scores: &[&Score], place: Option<usize>| {
             let mut p = Paint::new(1280.0, 800.0, false);
-            p.card((0.0, 0.0, 600.0, 68.0), &song, 1.0, scores);
-            (texts(&p.shapes), p.shapes.iter().any(|v| v.str_of("key") == song.scores_key()))
+            p.card((0.0, 0.0, 600.0, 68.0), &song, 1.0, scores, place);
+            (texts(&p.shapes).join(", "), p.shapes.iter().any(|v| v.str_of("key") == song.scores_key()))
         };
-        assert_eq!(card(&[]), (vec!["A".into(), "3:20".into()], false));
-        assert_eq!(card(&all.iter().collect::<Vec<_>>()), (vec!["A".into(), "Best 90.233".into(), "3:20".into()], true));
+        assert_eq!(card(&[], None), ("Reserve, A, 3:20".into(), false));
+        assert_eq!(card(&all.iter().collect::<Vec<_>>(), None), ("Reserve, A, Best 90.233, 3:20".into(), true));
         // one that was ended early is no best one, but it is there
-        assert_eq!(card(&[&all[1]]), (vec!["A".into(), "Your scores".into(), "3:20".into()], true));
+        assert_eq!(card(&[&all[1]], Some(3)), ("Reserved · 3, A, Your scores, 3:20".into(), true));
         let mut p = Paint::new(1280.0, 800.0, false);
         p.scores(&song, &all.iter().collect::<Vec<_>>());
         let told = texts(&p.shapes);

@@ -3,13 +3,14 @@
 //! a chorus of several voices, or with a guitar still in it.  data/heights.bin holds its bands
 //! and weights (prepare.py).
 
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Mutex;
 
 use realfft::RealFftPlanner;
 
 use crate::pitch::{self, semitone, Line};
 use crate::separate::VOICE_RATE;
 use crate::singer;
+use crate::work::Work;
 
 /// The network hears mono sound at this rate, and gives a height for each `HOP` samples.
 pub const RATE: u32 = 16_000;
@@ -262,8 +263,8 @@ impl Heights {
     }
 
     /// The heights of the voice in `x` (at `RATE`), as semitones; empty when stopped.
-    pub fn track(&self, x: &[f32], stop: &AtomicBool) -> Track {
-        moments(&self.hear_all(x, stop))
+    pub fn track(&self, x: &[f32], work: &Work) -> Track {
+        moments(&self.hear_all(x, work))
     }
 
     /// The heights at some places of a voice that still goes on (`x`, its last sound, at
@@ -281,28 +282,21 @@ impl Heights {
 
     /// For each moment of `x` how likely each height is, and how sure it is (0 to 1) that there
     /// is one; empty when stopped.
-    fn hear_all(&self, x: &[f32], stop: &AtomicBool) -> Vec<(Vec<f32>, f32)> {
+    fn hear_all(&self, x: &[f32], work: &Work) -> Vec<(Vec<f32>, f32)> {
         let moments = x.len() / HOP;
-        let threads = std::thread::available_parallelism().map(|n| n.get()).unwrap_or(2).saturating_sub(1).clamp(1, 6);
         let mut out: Vec<(Vec<f32>, f32)> = vec![(vec![], 0.0); moments];
-        let pieces = std::sync::Mutex::new(out.chunks_mut(PIECE).enumerate().collect::<Vec<_>>());
-        std::thread::scope(|s| {
-            for _ in 0..threads {
-                s.spawn(|| loop {
-                    let Some((i, piece)) = pieces.lock().ok().and_then(|mut p| p.pop()) else { return };
-                    if stop.load(Ordering::Relaxed) {
-                        return;
-                    }
-                    let (from, to) = (i * PIECE, i * PIECE + piece.len());
-                    let first = from.saturating_sub(AROUND);
-                    let heard = self.hear(self.spectra(x, first, (to + AROUND).min(moments)));
-                    for (p, (heights, any)) in piece.iter_mut().zip(heard.into_iter().skip(from - first)) {
-                        *p = (heights, odds(any));
-                    }
-                });
+        let pieces: Vec<Mutex<&mut [(Vec<f32>, f32)]>> = out.chunks_mut(PIECE).map(Mutex::new).collect();
+        work.share(pieces.len(), |i| {
+            let Ok(mut piece) = pieces[i].lock() else { return };
+            let (from, to) = (i * PIECE, i * PIECE + piece.len());
+            let first = from.saturating_sub(AROUND);
+            let heard = self.hear(self.spectra(x, first, (to + AROUND).min(moments)));
+            for (p, (heights, any)) in piece.iter_mut().zip(heard.into_iter().skip(from - first)) {
+                *p = (heights, odds(any));
             }
         });
-        if stop.load(Ordering::Relaxed) {
+        drop(pieces);
+        if work.stopped() {
             return vec![];
         }
         out
@@ -459,7 +453,7 @@ mod tests {
             .collect();
         // (of three voices at once it takes the likeliest at each moment, `track()` stays with one)
         let likeliest = |likely: &[f32]| (0..STEPS).max_by(|a, b| likely[*a].total_cmp(&likely[*b])).unwrap();
-        let heard = network().hear_all(&x, &AtomicBool::new(false));
+        let heard = network().hear_all(&x, &Work::default());
         let track: Vec<(f32, f32)> = heard.iter().map(|(likely, sure)| (height(likely, likeliest(likely)), *sure)).collect();
         assert_eq!(track.len(), 187);
         for (at, height, sure) in [(20, 55.785, 0.931), (40, 57.519, 0.9023), (55, 55.748, 0.9509), (75, 64.423, 0.6767), (90, 64.282, 0.7976), (115, 64.756, 0.6631)] {
@@ -467,7 +461,9 @@ mod tests {
         }
         // (the sudden end of the sound is a click)
         assert!(track[130..180].iter().all(|t| t.1 < FAINT), "{:?}", &track[130..180]);
-        assert!(network().track(&x, &AtomicBool::new(true)).is_empty());
+        let stopped = Work::default();
+        stopped.stop();
+        assert!(network().track(&x, &stopped).is_empty());
     }
 
     /// A held voice with a chime over it for a moment, then a leap that stays.
@@ -519,7 +515,7 @@ mod tests {
         let x = sing(VOICE_RATE, 3.2, tune);
         // (longer than one piece: the pieces fit together)
         let long = [x.clone(), x.clone(), x].concat();
-        let l = line(&long, &network().track(&small_voice(&long), &AtomicBool::new(false)));
+        let l = line(&long, &network().track(&small_voice(&long), &Work::default()));
         assert_eq!((l.pitch.len(), l.faint.len()), (l.level.len(), l.level.len()));
         for (f, p) in l.pitch.iter().enumerate() {
             let t = pitch::seconds(f, VOICE_RATE) % 3.2;

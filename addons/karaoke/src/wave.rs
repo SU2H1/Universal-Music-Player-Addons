@@ -2,11 +2,12 @@
 
 use std::io::Read;
 use std::process::{Command, Stdio};
-use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 
 use realfft::num_complex::Complex;
 use realfft::{ComplexToReal, RealFftPlanner, RealToComplex};
+
+use crate::work::Work;
 
 pub type C32 = Complex<f32>;
 
@@ -29,7 +30,7 @@ pub fn command(program: &str) -> Command {
 }
 
 /// The song at `path` as interleaved stereo at `RATE` (Err: what FFmpeg said).
-pub fn decode(ffmpeg: &str, path: &str, stop: &AtomicBool) -> Result<Vec<f32>, String> {
+pub fn decode(ffmpeg: &str, path: &str, work: &Work) -> Result<Vec<f32>, String> {
     let mut child = command(ffmpeg)
         .args(["-v", "error", "-nostdin", "-i"])
         .arg(path)
@@ -54,7 +55,7 @@ pub fn decode(ffmpeg: &str, path: &str, stop: &AtomicBool) -> Result<Vec<f32>, S
     let mut have = 0;
     loop {
         let n = out.read(&mut buf[have..]).unwrap_or(0);
-        if n == 0 || stop.load(Ordering::Relaxed) {
+        if n == 0 || work.stopped() {
             break;
         }
         have += n;
@@ -63,7 +64,7 @@ pub fn decode(ffmpeg: &str, path: &str, stop: &AtomicBool) -> Result<Vec<f32>, S
         buf.copy_within(whole..have, 0);
         have -= whole;
     }
-    if stop.load(Ordering::Relaxed) {
+    if work.stopped() {
         let _ = child.kill();
     }
     let _ = child.wait();
