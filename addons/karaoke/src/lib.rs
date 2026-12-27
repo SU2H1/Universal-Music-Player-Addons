@@ -9,8 +9,9 @@
 //! * `sound`: what is heard; `mic`, `score`: what is sung, and how well; `scores`: the scores
 //!   that are kept;
 //! * `screen`, `look`, `text`: what is shown (Karaoke is the whole screen: the player draws no
-//!   bar and no list of its own); `queue`: the songs that are reserved; `remote`: what a phone or
-//!   another computer shows to work all this; this file ties them to the player (`Karaoke`).
+//!   bar and no list of its own), and `phone`: the same where Karaoke itself runs on a phone;
+//!   `queue`: the songs that are reserved; `remote`: what a phone or another computer shows to
+//!   work the Karaoke of a computer; this file ties them to the player (`Karaoke`).
 //!
 //! A song is prepared in a thread of its own (`work`) when the screen opens with it (about six
 //! seconds for each minute of music on four cores; the music waits), the first reserved one while
@@ -19,10 +20,12 @@
 pub mod align;
 pub mod ear;
 pub mod heights;
+pub mod leak;
 pub mod look;
 pub mod melody;
 pub mod mic;
 pub mod net;
+pub mod phone;
 pub mod pitch;
 pub mod queue;
 pub mod readings;
@@ -46,7 +49,7 @@ static NOTICES: &str = include_str!("../NOTICES.txt");
 use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU32, Ordering};
-use std::sync::{Arc, Mutex, MutexGuard, OnceLock};
+use std::sync::{Arc, Mutex, MutexGuard, OnceLock, Weak};
 use std::time::{Duration, Instant};
 
 use ump_addon::json::{obj, parse, Value};
@@ -54,10 +57,12 @@ use ump_addon::{export_addon, Addon, Host, LOG_WARNING};
 
 use ear::Ear;
 use heights::Heights;
+use leak::{Leak, Played};
 use look::{Entry, Found, Grid, Setup, Steering};
 use melody::Melody;
-use mic::{Clock, Mic, Trouble};
+use mic::{Clock, May, Mic, Trouble};
 use net::Net;
+use phone::{Library, Page, Phone};
 use queue::Queue;
 use readings::Dictionary;
 use remote::View;
@@ -94,29 +99,54 @@ static SPEECH: &[u8] = &[];
 
 const KEYS: i32 = 6;
 
-fn network() -> Option<&'static Net> {
-    static NET: OnceLock<Option<Net>> = OnceLock::new();
-    NET.get_or_init(|| Net::read(MODEL)).as_ref()
+/// This is the add-on of a phone.  (The feature shows a phone's screen on a computer, to look at
+/// it there.)
+const ON_PHONE: bool = cfg!(any(target_os = "android", feature = "phone"));
+
+/// What only the preparing of a song needs: read when a song needs it (in a tenth of a second) and
+/// gone from the memory after the last one, for a phone has little of it.
+struct Shelf<X>(Mutex<Weak<X>>);
+
+impl<X> Shelf<X> {
+    const fn new() -> Self {
+        Shelf(Mutex::new(Weak::new()))
+    }
+
+    fn take(&self, read: impl FnOnce() -> Option<X>) -> Option<Arc<X>> {
+        let mut there = lock(&self.0);
+        if let Some(x) = there.upgrade() {
+            return Some(x);
+        }
+        let x = Arc::new(read()?);
+        *there = Arc::downgrade(&x);
+        Some(x)
+    }
 }
 
-fn listener() -> Option<&'static Ear> {
-    static EARS: OnceLock<Option<Ear>> = OnceLock::new();
-    EARS.get_or_init(|| Ear::read(EAR)).as_ref()
+fn network() -> Option<Arc<Net>> {
+    static NET: Shelf<Net> = Shelf::new();
+    NET.take(|| Net::read(MODEL))
 }
 
+fn listener() -> Option<Arc<Ear>> {
+    static EARS: Shelf<Ear> = Shelf::new();
+    EARS.take(|| Ear::read(EAR))
+}
+
+fn reader() -> Option<Arc<Speech>> {
+    static S: Shelf<Speech> = Shelf::new();
+    S.take(|| Speech::read(SPEECH))
+}
+
+fn dictionary() -> Option<Arc<Dictionary>> {
+    static D: Shelf<Dictionary> = Shelf::new();
+    D.take(|| Dictionary::read(READINGS))
+}
+
+/// (The microphone needs it, too, all the time.)
 fn heights() -> Option<&'static Heights> {
     static H: OnceLock<Option<Heights>> = OnceLock::new();
     H.get_or_init(|| Heights::read(HEIGHTS)).as_ref()
-}
-
-fn reader() -> Option<&'static Speech> {
-    static S: OnceLock<Option<Speech>> = OnceLock::new();
-    S.get_or_init(|| Speech::read(SPEECH)).as_ref()
-}
-
-fn dictionary() -> Option<&'static Dictionary> {
-    static D: OnceLock<Option<Dictionary>> = OnceLock::new();
-    D.get_or_init(|| Dictionary::read(READINGS)).as_ref()
 }
 
 /// A lock that a panic elsewhere cannot close.
@@ -159,6 +189,9 @@ const REST: Duration = Duration::from_secs(15);
 const SHORTLY: Duration = Duration::from_secs(5);
 /// A line about what somebody reserved stays so long.
 const NEWS: Duration = Duration::from_secs(6);
+/// On a phone the microphone is closed so long after the last picture of a song: another app is on
+/// the display, or it is off.
+const AWAY: Duration = Duration::from_secs(2);
 
 /// A song was sung to its end when this share of its notes has gone by.
 const WHOLE: f64 = 0.9;
@@ -175,8 +208,9 @@ fn sung(line: &pitch::Line, flux: &[f32], odds: &[f32], tone: &[f32], lyrics: &s
         let pitch = (0..sings.len()).map(|f| if faint(at(f)) { line.faint[f] } else { line.pitch[f] }.filter(|_| sings[f])).collect();
         (melody::read(&pitch::Line { pitch, faint: vec![], level: line.level.clone(), sure: line.sure.clone() }, flux, separate::VOICE_RATE, allowed, syllables), sings)
     };
+    let readings = dictionary();
     let lines_of = |(all, sings): &(Melody, Vec<bool>), listen| {
-        words::lines(lyrics, dictionary(), all, &singer::heard(line, sings), length, listen)
+        words::lines(lyrics, readings.as_deref(), all, &singer::heard(line, sings), length, listen)
     };
     // the words first: they say where the singer is to be heard, and only what is sung in a
     // line is a note to sing (not the choirs and shouts between the lines)
@@ -248,7 +282,7 @@ pub fn prepare(ffmpeg: &str, path: &str, lyrics: &str, work: &Work, progress: &(
         return Err(T::TooLong);
     }
     progress(0.07);
-    let parts = separate::separate(net, &x, work, &|p| progress(0.07 + 0.33 * p)).ok_or(T::Failed)?;
+    let parts = separate::separate(&net, &x, work, &|p| progress(0.07 + 0.33 * p)).ok_or(T::Failed)?;
     let song = singer::small(&x);
     drop(x);
     let little = singer::small_voice(&parts.voice);
@@ -259,14 +293,16 @@ pub fn prepare(ffmpeg: &str, path: &str, lyrics: &str, work: &Work, progress: &(
     singer::raise(&mut line, &parts.voice);
     let flux = melody::flux(&parts.voice);
     let tone = singer::tone(&line, &parts.voice);
+    drop(net);
     progress(0.53);
-    let odds = singer::odds(listener(), &line, &parts.voice, &little, &song, work);
+    let odds = singer::odds(listener().as_deref(), &line, &parts.voice, &little, &song, work);
     if work.stopped() {
         return Err(T::Failed);
     }
     progress(0.65);
     let sounds = melody::sounds(&parts.voice, &line, &flux, separate::VOICE_RATE);
-    let listen = reader().map(|r| |lines: &[words::Asked]| r.words(&little, &sounds, lines, work, &|p| progress(0.65 + 0.35 * p)));
+    let reader = reader();
+    let listen = reader.as_ref().map(|r| |lines: &[words::Asked]| r.words(&little, &sounds, lines, work, &|p| progress(0.65 + 0.35 * p)));
     let (melody, lines) = sung(&line, &flux, &odds, &tone, lyrics, length, listen.as_ref().map(|l| l as &words::Listen));
     let pages = screen::pages(&melody, &lines);
     Ok(Song { mask: parts.mask, melody, lines, pages })
@@ -293,8 +329,9 @@ struct Shared {
     key: AtomicI32,
     /// the singer keeps the colour of their voice in another key
     natural: AtomicBool,
-    /// the rate of the sound that plays
+    /// the rate of the sound that plays, and on a phone that sound itself
     rate: AtomicU32,
+    played: Arc<Mutex<Played>>,
     devices: Mutex<Devices>,
 }
 
@@ -412,6 +449,28 @@ impl Wait {
     }
 }
 
+/// What is on the screen between its bars.
+enum Shows {
+    /// only these words: there is no song, or one that cannot be sung
+    Words(T),
+    /// a song that is prepared, and how far it is (0 to 1)
+    Soon(f32),
+    /// a song, at this second of it
+    Song(Arc<Song>, f64),
+    Score,
+}
+
+/// The screen at a moment, however it is laid out.
+struct Moment {
+    shows: Shows,
+    /// what there is to announce
+    says: Option<String>,
+    /// the song on the screen can be worked, as it is now
+    works: Steering,
+    /// it is in a part without lyrics
+    skips: bool,
+}
+
 /// The way to the player for the threads, which may still work when the add-on is closed: the
 /// player's functions are gone then.
 #[derive(Clone)]
@@ -431,6 +490,7 @@ pub struct Karaoke {
     host: Host,
     player: Player,
     ja: bool,
+    on_phone: bool,
     shared: Arc<Shared>,
     settings: Settings,
     /// the screen is open
@@ -463,8 +523,10 @@ pub struct Karaoke {
     playing: bool,
     duration: f64,
     full: bool,
-    /// the words in the search box, which stay after a song, and the songs that match them
+    /// the words in the search box, which stay after a song, how often they were taken out with
+    /// its cross, and the songs that match them
     query: String,
+    emptied: u32,
     found: Option<Found>,
     /// the place in the song (0 to 1) the user drags the slider to
     seeking: Option<f64>,
@@ -518,12 +580,14 @@ impl Karaoke {
             key: AtomicI32::new(0),
             natural: AtomicBool::new(true),
             rate: AtomicU32::new(0),
+            played: Arc::default(),
             devices: Mutex::default(),
         };
         Karaoke {
             host,
             player: Player(Arc::new(Mutex::new(Some(host)))),
             ja: false,
+            on_phone: ON_PHONE,
             shared: Arc::new(shared),
             settings: Settings::read(None),
             open: false,
@@ -543,6 +607,7 @@ impl Karaoke {
             duration: 0.0,
             full: false,
             query: String::new(),
+            emptied: 0,
             found: None,
             seeking: None,
             setup: false,
@@ -641,8 +706,23 @@ impl Karaoke {
     fn listen(&mut self) {
         let shared = self.shared.clone();
         let output = lock(&shared.devices).output.clone();
-        self.mic = Some(Mic::open(&self.settings.microphone, &output, self.settings.myself / 100.0, move |when, h| {
-            let Some(at) = lock(&shared.clock).song(when) else { return };
+        // (a phone asks its user whether an app may hear it, and an app that is not on the display
+        // hears nothing)
+        let (seen, player, on_phone) = (self.shared.clone(), self.player.clone(), self.on_phone);
+        let may = move || {
+            if !on_phone {
+                return May::Listen;
+            }
+            let seen = lock(&seen.clock).age();
+            allowed(seen, || player.with(|host| host.call(r#"{"call":"microphone"}"#)).flatten())
+        };
+        // (what a phone's microphone hears cannot be played by an add-on)
+        let myself = if on_phone { 0.0 } else { self.settings.myself / 100.0 };
+        // (a phone's microphone hears its loudspeakers)
+        let leak = self.on_phone.then(|| Leak::new(shared.played.clone()));
+        let clock = self.shared.clone();
+        let clock = move |when| lock(&clock.clock).song(when);
+        self.mic = Some(Mic::open(&self.settings.microphone, &output, myself, may, clock, leak, move |at, h| {
             let key = shared.key.load(Ordering::Relaxed) as f32;
             hear(&mut lock(&shared.sung), Sung { at, pitch: h.pitch.map(|p| p - key), other: h.other.map(|p| p - key), level: h.level });
         }));
@@ -666,12 +746,17 @@ impl Karaoke {
         }
         self.on = on;
         if on {
-            self.list_devices();
+            if self.on_phone {
+                // (a song is about to be prepared: time enough to answer the phone's question)
+                self.ask("microphone", vec![("ask", "once".into())]);
+            } else {
+                self.list_devices();
+            }
             self.listen();
         } else {
             self.mic = None;
             self.sound = None;
-            lock(&self.shared.clock).runs = false;
+            lock(&self.shared.clock).stop();
         }
         self.ask("sound_active", vec![("active", on.into())]);
     }
@@ -682,7 +767,7 @@ impl Karaoke {
         if path.is_empty() {
             return;
         }
-        (self.choosing, self.follow) = (false, false);
+        (self.choosing, self.follow, self.duration) = (false, false, song.duration);
         self.chosen = Some(path.clone());
         let ready = {
             let s = lock(&self.shared.song);
@@ -724,12 +809,17 @@ impl Karaoke {
 
     /// Prepares the song at `path` in a thread of its own, which tells how far it is.
     fn start(&self, path: String, work: &Arc<Work>) {
-        let data = self.ask("song_data", vec![("path", path.as_str().into())]).unwrap_or(Value::Null);
-        let (ffmpeg, lyrics) = (data.str_of("ffmpeg").to_string(), data.str_of("lyrics").to_string());
         let (shared, mine, player, own) = (self.shared.clone(), work.clone(), self.player.clone(), path.clone());
         let started = std::thread::Builder::new().name("karaoke-prepare".into()).spawn(move || {
             let tell = |r: Ready| shared.tell(&path, &mine, r);
-            let made = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| prepare(&ffmpeg, &path, &lyrics, &mine, &|p| tell(Ready::Soon(p)))));
+            // (another computer may have to be asked for the lyrics)
+            let ask = obj(vec![("call", "song_data".into()), ("path", path.as_str().into())]).to_string();
+            let data = player.with(|host| host.call(&ask)).flatten().and_then(|a| parse(&a)).unwrap_or(Value::Null);
+            if !data.str_of("lyrics_error").is_empty() {
+                return tell(Ready::Not(T::NoAnswer));
+            }
+            let (ffmpeg, lyrics) = (data.str_of("ffmpeg"), data.str_of("lyrics"));
+            let made = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| prepare(ffmpeg, &path, lyrics, &mine, &|p| tell(Ready::Soon(p)))));
             match made.unwrap_or(Err(T::Failed)) {
                 Ok(song) => tell(Ready::Yes(Arc::new(song))),
                 Err(why) => {
@@ -838,12 +928,16 @@ impl Karaoke {
         let mut position = number("position").unwrap_or(0.0);
         self.full = m.get("full_screen").and_then(Value::as_bool).unwrap_or(false);
         self.playing = playing;
-        self.tells = m.get("video").is_some();
-        self.duration = number("duration").unwrap_or(0.0);
+        // (a page with a video has no place on a phone)
+        self.tells = !self.on_phone && m.get("video").is_some();
         let song = m.get("song").filter(|s| !s.str_of("path").is_empty());
         let heard = song.map(|s| s.str_of("path").to_string()).unwrap_or_default();
         if self.chosen.as_ref() == Some(&heard) {
             self.chosen = None;
+        }
+        // (until the player has the song that was chosen here, it tells the length of another one)
+        if self.chosen.is_none() {
+            self.duration = number("duration").unwrap_or(0.0);
         }
         self.turn();
         self.get_ready();
@@ -853,7 +947,7 @@ impl Karaoke {
             let back = !own.is_empty() && self.resting && playing && heard == own;
             self.resting |= !playing;
             if !back {
-                lock(&self.shared.clock).runs = false;
+                lock(&self.shared.clock).stop();
                 return self.list(p, m, &own, song.map(Entry::read));
             }
             // (the keyboard's Play goes back to the song)
@@ -869,6 +963,9 @@ impl Karaoke {
         }
         // (while another song is chosen, the player still tells of the one before)
         self.video = if self.chosen.is_none() { Video::read(m) } else { Video::None };
+        if self.on_phone && matches!(self.video, Video::Linked { .. }) {
+            self.video = Video::None;
+        }
         enum Is {
             Empty,
             Soon(f32),
@@ -917,36 +1014,33 @@ impl Karaoke {
         let rate = self.shared.rate.load(Ordering::Relaxed);
         let now = if left > 0.0 { -left } else { position - if rate > 0 { sound::late(rate) } else { 0.0 } };
         let singing = matches!(is, Is::Ready(_)) && self.begun && playing && !self.finished;
-        *lock(&self.shared.clock) = Clock { at: now, when: Instant::now(), runs: singing };
+        let now = lock(&self.shared.clock).tell(now, Instant::now(), singing);
         if singing && !ended {
             self.after = None;
         }
         if let Some(mic) = &self.mic {
             mic.speak_through(&lock(&self.shared.devices).output);
         }
-        let (top, height) = look::middle(w, h);
-        p.within(top, height);
-        let (mut steers, mut sung) = (false, false);
-        // (whether the video may open now, or with the next picture)
-        let mut opens = false;
         // the player does not have the song yet: its picture comes once it is known what it shows
         let comes = self.chosen.is_some() && match self.waits {
             Some(w) => w.until.is_none(),
             None => self.fresh.is_some_and(|t| t.elapsed() < OPENING),
         };
-        match is {
-            Is::Empty => p.message(height * 0.5, self.t(T::Choose)),
+        // (after its last note or word nothing more is sung)
+        let mut sung = false;
+        let shows = match is {
+            Is::Empty => Shows::Words(T::Choose),
             Is::Not(why) => {
                 self.after.get_or_insert_with(|| Instant::now() + SHORTLY);
-                p.message(height * 0.5, self.t(why));
+                Shows::Words(why)
             }
             Is::Soon(share) => {
                 if sounds {
                     self.ask("pause", vec![]);
                 }
-                p.preparing(share, &path, &self.title, &self.artist);
+                Shows::Soon(share)
             }
-            Is::Ready(_) if comes => p.preparing(1.0, &path, &self.title, &self.artist),
+            Is::Ready(_) if comes => Shows::Soon(1.0),
             Is::Ready(song) => {
                 let ended = ended && !self.anew;
                 self.judge(&song, now, ended);
@@ -955,100 +1049,176 @@ impl Karaoke {
                 } else if ended && !self.finished {
                     self.over(&song, f64::MAX);
                 }
-                if self.finished {
-                    let mut beside = Beside::default();
-                    if self.kept {
-                        beside = look::compared(self.ja, &self.scores.of(&self.entry()));
-                    }
-                    if self.unsaved {
-                        (beside.now, beside.better) = (self.t(T::NotKept).to_string(), false);
-                    }
-                    p.result(&self.judged, &self.title, &self.artist, &beside);
-                    if self.judged.total <= 0.0 {
-                        p.message(height * 0.549, self.t(T::NotHeard));
-                    }
-                } else {
-                    opens = self.sing(&mut p, &song, if playing { now + SEEN } else { now }) && self.video.opens();
-                    steers = true;
-                    // (after its last note or word nothing more is sung)
-                    sung = song.last().is_some_and(|l| now > l + 1.0);
-                }
+                sung = self.finished || song.last().is_some_and(|l| now > l + 1.0);
+                if self.finished { Shows::Score } else { Shows::Song(song, if playing { now + SEEN } else { now }) }
             }
-        }
-        // (the score has its own button to choose another song)
-        let bright = steers && (matches!(self.video, Video::File(_)) || !self.settings.background.is_empty());
-        let says = self.says(sung || self.finished, steers);
-        p.top(!self.finished, self.queue.all().len(), says.as_ref().map(|(s, color)| (s.as_str(), *color)), self.full, bright);
-        if self.finished {
-            let next = if self.queue.is_empty() { self.follow.then_some(None) } else { Some(self.left()) };
-            p.after(next, !self.scores.of(&self.entry()).is_empty());
-            self.look(&mut p);
-        } else if steers {
-            p.steering(&Steering {
-                playing,
-                at: position,
-                duration: self.duration,
-                seeking: self.seeking,
-                key: self.shared.key.load(Ordering::Relaxed),
-                keys: KEYS,
-                vocals: self.settings.vocals,
-                natural: self.settings.natural,
-            });
-            // (not before the player has begun the song)
-            if !self.anew && self.chosen.is_none() && self.waits.is_none() && self.skip(position).is_some() {
-                p.skipping();
-            }
-            if self.setup {
-                let (microphones, outputs) = (self.microphones(), self.outputs());
-                let d = lock(&self.shared.devices);
-                let outputs = outputs.as_deref().map(|all| (all, d.output.as_str()));
-                p.setup(&Setup { microphones: &microphones, microphone: &self.settings.microphone, outputs, myself: self.settings.myself, mute: self.mic.as_ref().is_some_and(|m| m.mute()), background: &self.settings.background });
-            }
-        }
+        };
+        let steers = matches!(shows, Shows::Song(..));
+        let works = Steering {
+            playing,
+            at: position,
+            duration: self.duration,
+            seeking: self.seeking,
+            key: self.shared.key.load(Ordering::Relaxed),
+            keys: KEYS,
+            vocals: self.settings.vocals,
+            natural: self.settings.natural,
+        };
+        // (not before the player has begun the song)
+        let skips = steers && !self.anew && self.chosen.is_none() && self.waits.is_none() && self.skip(position).is_some();
+        let b = Moment { says: self.announces(sung), works, skips, shows };
+        let place = match self.phone(&p) {
+            Some(f) => self.small(&mut p, &f, m, &b),
+            None => self.large(&mut p, m, &b),
+        };
+        // (whether the video may open now, or with the next picture)
+        let opens = place && self.video.opens();
         if let Some(w) = &mut self.waits {
             w.still |= steers && !sounds;
             if w.until.is_none() && (!(comes || opens) || w.since.elapsed() > OPENING) {
                 w.counts();
             }
         }
-        self.reservations(&mut p, m);
         // (while a song is prepared there is nothing to go along with)
         let video = match &self.video {
             Video::File(f) if steers || self.finished => Some(f.as_str()),
             _ => None,
         };
-        self.show(p, video, if self.finished { 0.5 } else { 0.3 }, true, vec![])
+        // who sings touches nothing: the display stays on until then, and until the next song
+        let awake = singing || self.waits.is_some() || matches!(b.shows, Shows::Soon(_)) || self.left().is_some();
+        // (a phone's battery: no more pictures than can be told apart)
+        let every = match b.shows {
+            Shows::Song(..) if singing => 0.033,
+            Shows::Song(..) if self.waits.is_none() => 0.5,
+            _ => 0.2,
+        };
+        let mut more = vec![("awake", awake.into())];
+        if self.on_phone {
+            more.extend([("every", every.into()), ("back", "leave".into())]);
+        }
+        self.show(p, video, if self.finished { 0.5 } else { 0.3 }, true, more)
     }
 
-    /// What the bar at the top says, and in which colour: what somebody has just reserved, the
-    /// song that comes next (`sung`: this one is over, or as good as), or the one that is sung
-    /// (`steers`).
-    fn says(&self, sung: bool, steers: bool) -> Option<(String, &'static str)> {
+    /// How a phone's screen is divided (None: this is a computer).
+    fn phone(&self, p: &Paint) -> Option<Phone> {
+        self.on_phone.then(|| Phone::of(p.full.0, p.full.1))
+    }
+
+    /// The screen of a computer; whether there is a place for the song's video on it.
+    fn large(&self, p: &mut Paint, m: &Value, b: &Moment) -> bool {
+        let (top, height) = look::middle(p.full.0, p.full.1);
+        p.within(top, height);
+        let mut place = false;
+        match &b.shows {
+            Shows::Words(why) => p.message(height * 0.5, self.t(*why)),
+            Shows::Soon(share) => p.preparing(*share, &self.path(), &self.title, &self.artist),
+            Shows::Song(song, now) => place = self.sing(p, song, *now, None),
+            Shows::Score => {
+                p.result(&self.judged, &self.title, &self.artist, &self.beside());
+                if self.judged.total <= 0.0 {
+                    p.message(height * 0.549, self.t(T::NotHeard));
+                }
+            }
+        }
+        let steers = matches!(b.shows, Shows::Song(..));
+        let bright = steers && (matches!(self.video, Video::File(_)) || !self.settings.background.is_empty());
+        let name = self.entry().name();
+        let says = b.says.as_deref().map(|s| (s, screen::GOOD)).or(steers.then_some((name.as_str(), screen::WHITE)));
+        // (the score has its own button to choose another song)
+        p.top(!self.finished, self.queue.all().len(), says, self.full, bright);
+        match b.shows {
+            Shows::Score => {
+                p.after(self.coming(), !self.scores.of(&self.entry()).is_empty());
+                self.look(p);
+            }
+            Shows::Song(..) => {
+                p.steering(&b.works);
+                if b.skips {
+                    p.skipping();
+                }
+                if self.setup {
+                    let (microphones, outputs) = (self.microphones(), self.outputs());
+                    let d = lock(&self.shared.devices);
+                    let outputs = outputs.as_deref().map(|all| (all, d.output.as_str()));
+                    p.setup(&Setup { microphones: &microphones, microphone: &self.settings.microphone, outputs, myself: self.settings.myself, mute: self.mic.as_ref().is_some_and(|m| m.mute()), background: &self.settings.background });
+                }
+            }
+            _ => {}
+        }
+        if self.queued {
+            p.reservations(self.queue.all(), scrolled(m, "reserved"));
+        }
+        place
+    }
+
+    /// The screen of a phone, which has no place for a video.
+    fn small(&self, p: &mut Paint, f: &Phone, m: &Value, b: &Moment) -> bool {
+        p.within(0.0, p.full.1);
+        if matches!(b.shows, Shows::Words(_) | Shows::Soon(_)) {
+            p.hall(phone::MORE);
+        }
+        match &b.shows {
+            Shows::Words(why) => p.nothing(f, self.t(*why)),
+            Shows::Soon(share) => p.waited_for(f, *share, (&self.path(), &self.title, &self.artist), self.t(T::Headphones)),
+            Shows::Song(song, now) => {
+                self.sing(p, song, *now, Some(&f.page()));
+                p.below(f, &b.works, b.skips);
+            }
+            Shows::Score => p.result_page(f, &self.judged, &self.beside(), self.coming(), !self.scores.of(&self.entry()).is_empty()),
+        }
+        let (steers, soon) = (matches!(b.shows, Shows::Song(..)), matches!(b.shows, Shows::Soon(_)));
+        let says = match &b.says {
+            Some(s) => (s.as_str(), "", screen::GOOD),
+            // (it is on the page already)
+            None if soon => ("", "", screen::WHITE),
+            None => (self.title.as_str(), self.artist.as_str(), screen::WHITE),
+        };
+        p.head(f, steers || soon, says, self.queue.all().len(), steers);
+        if self.finished {
+            if let Some(song) = &self.looked_at {
+                p.scores_sheet(f, song, &self.scores.of(song));
+            }
+        } else if steers && self.setup {
+            let refused = self.mic.as_ref().is_some_and(|m| m.trouble() == Trouble::NotYet);
+            p.settings_sheet(f, self.settings.vocals, self.settings.natural, refused);
+        }
+        if self.queued {
+            p.reserved_sheet(f, self.queue.all(), scrolled(m, "reserved"));
+        }
+        false
+    }
+
+    /// What this score is next to the song's others.
+    fn beside(&self) -> Beside {
+        let mut beside = if self.kept { look::compared(self.ja, &self.scores.of(&self.entry())) } else { Beside::default() };
+        if self.unsaved {
+            (beside.now, beside.better) = (self.t(T::NotKept).to_string(), false);
+        }
+        beside
+    }
+
+    /// Whether another song follows the score, and in how many seconds, when it begins by itself.
+    fn coming(&self) -> Option<Option<f64>> {
+        if self.queue.is_empty() { self.follow.then_some(None) } else { Some(self.left()) }
+    }
+
+    /// What there is to announce: what somebody has just reserved, or the song that comes next
+    /// (`sung`: this one is over, or as good as).
+    fn announces(&self, sung: bool) -> Option<String> {
         if let Some(words) = self.news() {
-            return Some((words.to_string(), screen::GOOD));
+            return Some(words.to_string());
         }
-        if let Some(next) = self.queue.first().map(|r| r.song.name()) {
-            // (the score's own button shows the seconds)
-            if let Some(left) = self.left().filter(|_| !self.finished) {
-                return Some((self.t(T::NextIn).replacen("{}", &format!("{:.0}", left.ceil()), 1).replacen("{}", &next, 1), screen::GOOD));
-            }
-            if sung {
-                return Some((self.t(T::NextIs).replacen("{}", &next, 1), screen::GOOD));
-            }
+        let next = self.queue.first()?.song.name();
+        // (the score's own button shows the seconds)
+        if let Some(left) = self.left().filter(|_| !self.finished) {
+            return Some(self.t(T::NextIn).replacen("{}", &format!("{:.0}", left.ceil()), 1).replacen("{}", &next, 1));
         }
-        steers.then(|| (Entry { title: self.title.clone(), artist: self.artist.clone(), ..Entry::default() }.name(), screen::WHITE))
+        sung.then(|| self.t(T::NextIs).replacen("{}", &next, 1))
     }
 
     /// What somebody has just reserved with a phone or another computer.
     fn news(&self) -> Option<&str> {
         self.news.as_ref().filter(|n| n.1.elapsed() < NEWS).map(|n| n.0.as_str())
-    }
-
-    /// The panel with the reservations, if it is open.
-    fn reservations(&self, p: &mut Paint, m: &Value) {
-        if self.queued {
-            p.reservations(self.queue.all(), scrolled(m, "reserved"));
-        }
     }
 
     /// The panel with a song's scores, if it is open.
@@ -1058,9 +1228,22 @@ impl Karaoke {
         }
     }
 
+    fn path(&self) -> String {
+        lock(&self.shared.song).0.clone()
+    }
+
     /// The song on the screen.
     fn entry(&self) -> Entry {
-        Entry { path: lock(&self.shared.song).0.clone(), title: self.title.clone(), artist: self.artist.clone(), duration: self.duration }
+        Entry { path: self.path(), title: self.title.clone(), artist: self.artist.clone(), duration: self.duration }
+    }
+
+    /// What is said of a song without words: where to get them.
+    fn unwritten(&self) -> T {
+        match self.path().starts_with("http") {
+            true => T::FarNoLyrics,
+            false if self.on_phone => T::PhoneNoLyrics,
+            false => T::NoLyrics,
+        }
     }
 
     /// The song is over, or was ended at this second: its result is shown, and kept.
@@ -1112,17 +1295,43 @@ impl Karaoke {
             _ if alone => heard.map(|h| (h, "current", T::Current)),
             _ => Some(back()),
         };
-        let grid = Grid::new(p.full.0, p.full.1, waiting.is_some());
         if let Some(found) = m.get("songs") {
             self.found = Some(Found::read(found));
         }
-        p.choice(&grid, &self.query, self.found.as_ref(), waiting.as_ref().map(|(e, key, name)| (e, *key, *name)), &|e| (self.scores.of(e), self.queue.place(&e.path)));
-        p.top(false, self.queue.all().len(), self.news().map(|n| (n, screen::GOOD)), self.full, false);
-        self.look(&mut p);
-        self.reservations(&mut p, m);
-        let (from, count) = grid.wanted(scrolled(m, &look::list_key(&self.query)));
+        let waiting = waiting.as_ref().map(|(e, key, name)| (e, *key, *name));
+        let (from, count) = match self.phone(&p) {
+            Some(f) => {
+                // (its box to search in is a new one once it was emptied: it keeps what is typed)
+                let field = if self.emptied > 0 { format!("query:{}", self.emptied) } else { "query".into() };
+                let b = Library { says: self.news(), field: &field, query: &self.query, found: self.found.as_ref(), waiting, reserved: self.queue.all(), queued: self.queued };
+                let wanted = p.library(&f, &b, &|e| self.scores.of(e), &|key| scrolled(m, key));
+                if let Some(song) = &self.looked_at {
+                    p.scores_sheet(&f, song, &self.scores.of(song));
+                }
+                wanted
+            }
+            None => {
+                let grid = Grid::new(p.full.0, p.full.1, waiting.is_some());
+                p.choice(&grid, &self.query, self.found.as_ref(), waiting, &|e| (self.scores.of(e), self.queue.place(&e.path)));
+                p.top(false, self.queue.all().len(), self.news().map(|n| (n, screen::GOOD)), self.full, false);
+                self.look(&mut p);
+                if self.queued {
+                    p.reservations(self.queue.all(), scrolled(m, "reserved"));
+                }
+                grid.wanted(scrolled(m, &look::list_key(&self.query)))
+            }
+        };
         let find = obj(vec![("query", self.query.as_str().into()), ("from", (from as f64).into()), ("count", (count as f64).into())]);
-        self.show(p, None, 0.4, !alone, vec![("find", find)])
+        let mut more = vec![("find", find)];
+        if self.on_phone {
+            // (the songs that were asked for come with the next picture)
+            let there = m.get("songs").is_some_and(|s| s.str_of("query") == self.query && s.get("from").and_then(Value::as_f64) == Some(from as f64));
+            more.push(("every", if there { 0.5 } else { 0.05 }.into()));
+            if self.queued || self.looked_at.is_some() {
+                more.push(("back", "leave".into()));
+            }
+        }
+        self.show(p, None, 0.4, !alone, more)
     }
 
     /// The jump over the part without lyrics at this second of the song, if it is in one.
@@ -1133,41 +1342,55 @@ impl Karaoke {
         }
     }
 
-    /// The song at this second of it; whether there is a place for its video.
-    fn sing(&self, p: &mut Paint, song: &Song, now: f64) -> bool {
+    /// The song at this second of it, on a computer's screen or on the `page` of a phone's;
+    /// whether there is a place for its video.
+    fn sing(&self, p: &mut Paint, song: &Song, now: f64, page: Option<&Page>) -> bool {
         let notes = &song.melody.notes;
         let trouble = self.mic.as_ref().map_or(Trouble::Failed, Mic::trouble);
         let hint = match trouble {
             _ if notes.is_empty() => Some(T::NoNotes),
+            Trouble::NotYet => Some(T::PhoneMic),
             Trouble::Missing => Some(T::NoMic),
             Trouble::Refused => Some(T::MicRefused),
             Trouble::Failed => Some(T::MicFailed),
             Trouble::None => None,
         };
-        let plan = Plan::new(p.w, p.h, matches!(self.video, Video::Linked { .. }), hint.is_some(), look::over_the_bar(p.full, self.natural_shown()));
+        let plan = page.map_or_else(|| Plan::new(p.w, p.h, matches!(self.video, Video::Linked { .. }), hint.is_some(), look::over_the_bar(p.full, self.natural_shown())), |f| f.plan);
         if let Some(area) = plan.video {
             // (a panel lies over everything: the video goes away for so long)
             let shown = !self.setup && !self.queued && self.waits.is_none_or(|w| w.still);
-            p.video(area, &lock(&self.shared.song).0, shown);
+            p.video(area, &self.path(), shown);
         }
-        if let Some(page) = screen::page(&song.pages, now) {
-            p.bar(&plan, &song.melody, page, &self.judged, &lock(&self.shared.sung), self.late, now);
-            p.counts(&plan, &self.judged, notes, now);
+        if let Some(part) = screen::page(&song.pages, now) {
+            p.bar(&plan, &song.melody, part, &self.judged, &lock(&self.shared.sung), self.late, now);
+            if page.is_none_or(|f| f.counted) {
+                p.counts(&plan, &self.judged, notes, now);
+            }
         }
         // (a song that begins with singing is counted in)
         let until = song.first().filter(|f| *f < READY_S && now < *f).map(|f| (f - now).ceil());
         if let Some(t) = hint {
-            p.hint(&plan, self.t(t));
+            match page {
+                Some(f) => p.told(f, self.t(t), t == T::PhoneMic),
+                None => p.hint(&plan, self.t(t)),
+            }
         } else if let Some(until) = until {
             p.count(&plan, until as usize);
         }
         let first = song.lines.first().map_or(f64::MAX, |l| l.start);
         if song.lines.is_empty() {
-            p.message(plan.words, self.t(T::NoLyrics));
+            let why = self.t(self.unwritten());
+            match page {
+                Some(f) => p.unwritten(f, why),
+                None => p.message(plan.words, why),
+            }
         } else if now < first - 5.0 {
             p.title(&plan, &self.title, &self.artist);
         }
-        p.lyrics(&plan, &song.lines, now);
+        match page {
+            Some(f) => p.folded(f, &song.lines, now),
+            None => p.lyrics(&plan, &song.lines, now),
+        }
         plan.video.is_some() && !self.setup && !self.queued
     }
 
@@ -1189,9 +1412,16 @@ impl Karaoke {
             self.delay_at = Instant::now();
             if let Some(d) = score::delay(&song.melody, &sung) {
                 self.late = d;
+            } else if self.late == 0.0 {
+                // (what the microphone hears of the song itself is as late as who sings to it)
+                self.late = lock(&self.shared.played).found.unwrap_or(0.0);
             }
         }
         self.judged = score::judge(&song.melody, &sung, self.late, if all { f64::MAX } else { now });
+        // (a phone takes a moment of its own loudspeaker for singing now and then)
+        if all && self.on_phone && sung.iter().filter(|s| s.pitch.is_some()).count() * 50 < sung.len() {
+            self.judged.total = 0.0;
+        }
     }
 
     /// What the user did on the screen; the answer for the player, if there is one.
@@ -1236,7 +1466,7 @@ impl Karaoke {
                 }
             }
             // the song as it is, or without its singer; the notes and the score stay
-            "singer" => {
+            "singer" | "singer-on" => {
                 self.settings.vocals = if self.settings.vocals > 0.0 { 0.0 } else { 100.0 };
                 self.apply();
                 self.ask("restart_sound", vec![]);
@@ -1253,7 +1483,7 @@ impl Karaoke {
             "keep" => turn(0),
             "setup" => {
                 self.setup = !self.setup;
-                if self.setup {
+                if self.setup && !self.on_phone {
                     self.list_devices();
                 }
             }
@@ -1273,11 +1503,22 @@ impl Karaoke {
                 self.settings.background.clear();
                 self.save();
             }
-            "query" => self.query = words,
+            k if k == "query" || k.starts_with("query:") => self.query = words,
+            "clear" => {
+                self.query.clear();
+                self.emptied += 1;
+            }
             "current" => (self.choosing, self.follow) = (false, true),
-            "choose" => {
-                (self.choosing, self.resting, self.setup) = (true, false, false);
-                self.ask("pause", vec![]);
+            "choose" => self.browse(),
+            // a phone's back gesture: what was opened last is closed, then it goes to the list
+            "leave" => {
+                let sheet = std::mem::take(&mut self.queued) || self.looked_at.take().is_some() || std::mem::take(&mut self.setup);
+                if !sheet && !self.choosing {
+                    self.browse();
+                }
+            }
+            "allow" => {
+                self.ask("microphone", vec![("ask", true.into())]);
             }
             "reservations" => self.queued = true,
             "queue-close" | "queue-away" => self.queued = false,
@@ -1299,7 +1540,7 @@ impl Karaoke {
                 }
             }
             "skip" => {
-                let now = lock(&self.shared.clock).at;
+                let now = lock(&self.shared.clock).at();
                 match self.skip(now) {
                     Some(Skip::To(at)) => {
                         self.ask("seek", vec![("position", at.into())]);
@@ -1348,6 +1589,12 @@ impl Karaoke {
         None
     }
 
+    /// Another song is looked for, and the music rests meanwhile.
+    fn browse(&mut self) {
+        (self.choosing, self.resting, self.setup) = (true, false, false);
+        self.ask("pause", vec![]);
+    }
+
     /// A button of a reserved song: moves it up, or takes it out (false: it is none).
     fn arrange(&mut self, key: &str) -> bool {
         let of = |start: &str| key.strip_prefix(start).and_then(|id| id.parse::<u32>().ok());
@@ -1371,7 +1618,7 @@ impl Karaoke {
             self.after.get_or_insert_with(|| Instant::now() + SHORTLY);
             return;
         }
-        let at = lock(&self.shared.clock).at;
+        let at = lock(&self.shared.clock).at();
         self.judged_at = None;
         self.judge(&song, at, false);
         self.over(&song, at);
@@ -1401,6 +1648,16 @@ impl Karaoke {
             m.hear_myself(self.settings.myself / 100.0);
         }
     }
+}
+
+/// Whether a phone's microphone may be open: `seen`: how long ago somebody saw the song; `told`:
+/// the player's answer whether its user allows it (an older player does not know).
+fn allowed(seen: Duration, told: impl FnOnce() -> Option<String>) -> May {
+    if seen > AWAY {
+        return May::Wait;
+    }
+    let no = told().and_then(|a| parse(&a)).is_some_and(|t| t.get("allowed").and_then(Value::as_bool) == Some(false));
+    if no { May::NotYet } else { May::Listen }
 }
 
 /// How far a part of the last picture was scrolled.
@@ -1435,6 +1692,15 @@ impl Addon for Karaoke {
             }
             obj(v)
         };
+        let mut settings = vec![setting("vocals", T::Vocals, "number", T::VocalsHelp), setting("natural", T::Natural, "toggle", T::NaturalHelp)];
+        // (a phone has one microphone, chooses the output itself and lets no add-on browse its files)
+        if !self.on_phone {
+            settings.extend([
+                setting("microphone", T::Microphone, "text", T::MicrophoneHelp),
+                setting("myself", T::Myself, "number", T::MyselfHelp),
+                setting("background", T::Background, "text", T::BackgroundHelp),
+            ]);
+        }
         obj(vec![
             ("id", "ump.karaoke".into()),
             ("name", "Karaoke".into()),
@@ -1443,19 +1709,11 @@ impl Addon for Karaoke {
             ("description", text(false, T::About).into()),
             ("homepage", "https://github.com/SU2H1/Universal-Music-Player-Addons".into()),
             ("commands", Value::Arr(vec![obj(vec![("id", "sing".into()), ("title", text(false, T::Sing).into())])])),
-            (
-                "settings",
-                Value::Arr(vec![
-                    setting("vocals", T::Vocals, "number", T::VocalsHelp),
-                    setting("natural", T::Natural, "toggle", T::NaturalHelp),
-                    setting("microphone", T::Microphone, "text", T::MicrophoneHelp),
-                    setting("myself", T::Myself, "number", T::MyselfHelp),
-                    setting("background", T::Background, "text", T::BackgroundHelp),
-                ]),
-            ),
+            ("settings", Value::Arr(settings)),
             ("dsp", true.into()),
             ("stage", true.into()),
             ("remote", true.into()),
+            ("phone", true.into()),
         ])
         .to_string()
     }
@@ -1531,6 +1789,9 @@ impl Addon for Karaoke {
             natural: self.shared.natural.load(Ordering::Relaxed).then(|| song.as_ref().and_then(|s| s.melody.height(second)).unwrap_or(260.0)),
         };
         sound.run(x, wish);
+        if self.on_phone {
+            lock(&self.shared.played).put(x, channels, rate, second, sound::late(rate));
+        }
         self.follows = (path, second + (x.len() / channels.max(1)) as f64 / rate.max(1) as f64);
         self.sound = Some(sound);
     }
@@ -1549,6 +1810,16 @@ export_addon!(Karaoke::new);
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn what_preparing_needs_goes_after_the_last_song() {
+        static S: Shelf<u8> = Shelf::new();
+        let (a, b) = (S.take(|| Some(1)).unwrap(), S.take(|| panic!("it is there")).unwrap());
+        assert!(Arc::ptr_eq(&a, &b));
+        drop((a, b));
+        assert_eq!(S.take(|| None), None);
+        assert_eq!(S.take(|| Some(2)).as_deref(), Some(&2));
+    }
 
     #[test]
     fn going_back_in_the_song_forgets_what_was_sung_after() {
@@ -1695,6 +1966,8 @@ mod tests {
                     o.1 = m.str_of("output").to_string();
                     obj(vec![("ok", true.into())])
                 }
+                // (asked by the thread that prepares a song, whenever it gets to it)
+                "song_data" => obj(vec![("error", "unknown".into())]),
                 call => {
                     o.2.push(call.to_string());
                     obj(vec![("error", "unknown".into())])
@@ -1777,7 +2050,7 @@ mod tests {
         let left = k.waits.unwrap().left();
         assert!((1.5..=2.4).contains(&left), "{left}");
         assert_eq!(frame(&mut k, "playing", 0.4), ["pause"]);
-        let clock = lock(&k.shared.clock).at;
+        let clock = lock(&k.shared.clock).at();
         assert!((-2.4..-1.5).contains(&clock), "{clock}");
         // then it plays, once
         let over = Wait { until: Some(Instant::now()), ..Wait::new(2.4) };
@@ -2079,8 +2352,8 @@ mod tests {
         press(&mut k, &a.reserve_key());
         assert_eq!(k.queue.all().iter().map(|r| r.song.title.as_str()).collect::<Vec<_>>(), ["B", "C"]);
         // the next one is prepared while the first one is sung
-        let (shown, calls) = picture(&mut k, &asked, &a.path, "playing", 6.0, false);
-        assert!(shown.contains("Reservations · 2") && !shown.contains("Next") && calls.contains(&"song_data".to_string()), "{calls:?} {shown}");
+        let shown = picture(&mut k, &asked, &a.path, "playing", 6.0, false).0;
+        assert!(shown.contains("Reservations · 2") && !shown.contains("Next"), "{shown}");
         assert_eq!(lock(&k.shared.next).0, b.path);
         ready(&k);
         assert_eq!(picture(&mut k, &asked, &a.path, "playing", 7.0, false).1, [""; 0]);
@@ -2124,6 +2397,20 @@ mod tests {
         press(&mut k, &c.reserve_key());
         k.stage(&parse(r#"{"event": "closed"}"#).unwrap());
         assert_eq!((k.queue.all().len(), lock(&k.shared.next).0.as_str()), (1, ""));
+    }
+
+    #[test]
+    fn a_song_that_was_just_chosen_has_its_own_length() {
+        let asked = Asked::default();
+        let host = player(&asked);
+        let (mut k, [a, mut b, _]) = evening(&host);
+        b.duration = 200.0;
+        k.choose(&b);
+        // (the player still has the other one, of ten seconds)
+        for (song, length) in [(&a, 200.0), (&b, 10.0)] {
+            picture(&mut k, &asked, &song.path, "playing", 5.0, false);
+            assert_eq!(k.duration, length);
+        }
     }
 
     #[test]
@@ -2210,5 +2497,163 @@ mod tests {
         }
         k.stage(&frame("stopped", 9.0, true));
         assert!(k.finished);
+    }
+
+    /// One picture on a phone: what it tells the player besides the shapes, and the shapes.
+    fn on_a_phone(k: &mut Karaoke, more: &str) -> (String, String) {
+        let v = k.stage(&parse(&format!(r#"{{"event": "frame", "width": 412, "height": 880, "duration": 10, {more}}}"#)).unwrap());
+        let mut stage = v.get("stage").unwrap().clone();
+        let Value::Obj(all) = &mut stage else { panic!() };
+        let i = all.iter().position(|(key, _)| key == "shapes").unwrap();
+        let shapes = all.remove(i).1.to_string();
+        (stage.to_string(), shapes)
+    }
+
+    /// The list, a song sung on the phone, and its score; the phone's back gesture goes the same way
+    /// back.
+    #[test]
+    fn a_song_is_chosen_and_sung_on_a_phone() {
+        let asked = Asked::default();
+        let host = player(&asked);
+        let (mut k, [a, b, _]) = evening(&host);
+        (k.on_phone, k.open, k.on, k.begun) = (true, false, false, false);
+        *lock(&k.shared.song) = (String::new(), Ready::No);
+        let press = |k: &mut Karaoke, key: &str| {
+            k.input(&parse(&format!(r#"{{"key": "{key}", "value": true}}"#)).unwrap());
+            std::mem::take(&mut lock(&asked).2)
+        };
+        let has = |told: &str, what: &str| told.contains(what);
+        let (still, found) = (r#""state": "stopped""#, r#""state": "stopped", "songs": {"query": "", "from": 0, "total": 1, "list": [{"path": "/m/a.flac", "title": "A", "artist": "Band", "duration": 10}]}"#);
+        // the songs come with the next picture, which is there soon; then nothing moves
+        let (told, _) = on_a_phone(&mut k, still);
+        assert!(has(&told, r#""every":0.05"#) && has(&told, r#""find""#), "{told}");
+        // (on the list the gesture leaves Karaoke)
+        assert!(!has(&told, r#""back""#) && !has(&told, "awake"), "{told}");
+        let (told, shown) = on_a_phone(&mut k, found);
+        assert!(has(&told, r#""every":0.5"#) && has(&shown, &a.key()), "{told}");
+        // the box to search in is emptied: another one, as it keeps what is typed
+        k.input(&parse(r#"{"key": "query", "value": "abc"}"#).unwrap());
+        let (told, shown) = on_a_phone(&mut k, found);
+        assert!(has(&told, r#""query":"abc""#) && has(&told, r#""every":0.05"#) && has(&shown, r#""clear""#), "{told}");
+        press(&mut k, "clear");
+        let (told, shown) = on_a_phone(&mut k, still);
+        assert!(has(&told, r#""query":"""#) && has(&shown, r#""query:1""#) && !has(&shown, r#""query""#), "{shown}");
+        k.input(&parse(r#"{"key": "query:1", "value": "x"}"#).unwrap());
+        assert_eq!(std::mem::take(&mut k.query), "x");
+        // the reservations take the list's place, and the gesture goes back to it
+        press(&mut k, "reservations");
+        let (told, shown) = on_a_phone(&mut k, found);
+        assert!(has(&told, r#""back":"leave""#) && has(&shown, "No songs are reserved."), "{shown}");
+        press(&mut k, "leave");
+        assert!(!k.queued && k.choosing);
+        // a song is chosen: the user is asked for the microphone now, and only then
+        assert!(!k.on);
+        press(&mut k, &a.key());
+        assert!(!k.choosing && k.on && k.mic.is_some());
+        let (told, shown) = on_a_phone(&mut k, still);
+        assert!(has(&told, r#""awake":true"#) && has(&told, r#""every":0.2"#) && has(&told, r#""back":"leave""#), "{told}");
+        assert!(has(&shown, "headphones") && !has(&shown, r#""setup""#), "{shown}");
+        // it is ready, begins, and is sung
+        lock(&k.shared.song).1 = Ready::Yes(Arc::new(sung_well().0));
+        std::mem::take(&mut lock(&asked).2);
+        on_a_phone(&mut k, still);
+        assert!(lock(&asked).2.contains(&"play_song".to_string()));
+        let sings = |at: f64| format!(r#""state": "playing", "position": {at}, "song": {{"path": "/m/a.flac"}}"#);
+        let (told, shown) = on_a_phone(&mut k, &sings(6.0));
+        assert!(has(&told, r#""awake":true"#) && has(&told, r#""every":0.033"#) && has(&told, r#""back":"leave""#), "{told}");
+        assert!(["choose", "reservations", "setup", "close", "seek", "play", "again", "down", "up", "singer", "finish"].iter().all(|key| has(&shown, &format!(r#""key":"{key}""#))), "{shown}");
+        // paused, the display may go off
+        let (told, _) = on_a_phone(&mut k, r#""state": "paused", "position": 6.0, "song": {"path": "/m/a.flac"}"#);
+        assert!(has(&told, r#""awake":false"#) && has(&told, r#""every":0.5"#), "{told}");
+        // the settings lie over the song; the gesture closes them first
+        press(&mut k, "setup");
+        let (_, shown) = on_a_phone(&mut k, &sings(6.1));
+        assert!(["vocals", "natural", "singer-on", "setup-close"].iter().all(|key| has(&shown, &format!(r#""key":"{key}""#))) && !has(&shown, "mic:") && !has(&shown, r#""key":"myself""#), "{shown}");
+        press(&mut k, "singer-on");
+        assert_eq!(k.settings.vocals, 100.0);
+        assert_eq!(press(&mut k, "leave"), [""; 0]);
+        assert!(!k.setup && !k.choosing);
+        // then it goes to the list, and the song rests
+        assert_eq!(press(&mut k, "leave"), ["pause"]);
+        assert!(k.choosing);
+        press(&mut k, "back");
+        // its score, with the reserved song that follows
+        assert!(k.queue.add(b, "", false));
+        on_a_phone(&mut k, &sings(7.0));
+        *lock(&k.shared.sung) = sung_well().1;
+        let end = r#""state": "stopped", "position": 10.0, "ended": true, "song": {"path": "/m/a.flac"}"#;
+        let (told, shown) = on_a_phone(&mut k, end);
+        assert!(k.finished && has(&told, r#""awake":true"#) && has(&told, r#""every":0.2"#), "{told}");
+        assert!(has(&shown, "Next song · 15") && has(&shown, r#""key":"scores""#) && !has(&shown, r#""key":"seek""#), "{shown}");
+        press(&mut k, "scores");
+        assert!(has(&on_a_phone(&mut k, end).1, "scores-close"));
+        press(&mut k, "leave");
+        assert!(k.looked_at.is_none() && k.finished);
+        press(&mut k, "leave");
+        assert!(k.choosing);
+    }
+
+    /// What a computer has and a phone has not: a list of microphones and outputs, one's own voice,
+    /// a background, and the page of a linked video.
+    #[test]
+    fn a_phone_is_asked_for_nothing_it_does_not_have() {
+        let asked = Asked::default();
+        let host = player(&asked);
+        let (mut k, [a, ..]) = evening(&host);
+        let keys = |k: &Karaoke| {
+            let info = parse(&k.info()).unwrap();
+            assert_eq!(info.get("phone").and_then(Value::as_bool), Some(true));
+            info.get("settings").unwrap().as_array().iter().map(|s| s.str_of("key").to_string()).collect::<Vec<_>>()
+        };
+        assert_eq!(keys(&k), ["vocals", "natural", "microphone", "myself", "background"]);
+        k.on_phone = true;
+        assert_eq!(keys(&k), ["vocals", "natural"]);
+        // the player says that the microphone is not allowed: the page has a button that asks for it
+        k.mic = Some(Mic::open("", "", 0.0, || May::NotYet, |_| None, None, |_, _| {}));
+        for _ in 0..100 {
+            if k.mic.as_ref().unwrap().trouble() == Trouble::NotYet {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        let sings = format!(r#""state": "playing", "position": 6.0, "song": {{"path": "{}"}}, "video": "ready""#, a.path);
+        let (_, shown) = on_a_phone(&mut k, &sings);
+        assert!(shown.contains(r#""key":"allow""#) && !shown.contains(r#""kind":"video""#), "{shown}");
+        std::mem::take(&mut lock(&asked).2);
+        k.input(&parse(r#"{"key": "allow", "value": true}"#).unwrap());
+        assert_eq!(std::mem::take(&mut lock(&asked).2), ["microphone"]);
+        // (nothing lists the devices there)
+        k.input(&parse(r#"{"key": "setup", "value": true}"#).unwrap());
+        std::thread::sleep(Duration::from_millis(50));
+        assert_eq!(std::mem::take(&mut lock(&asked).2), [""; 0]);
+    }
+
+    /// A song without synced lyrics is sung without words, and says where they are to be got: in
+    /// its menu, on a phone under Properties there, and never here for another computer's song.
+    #[test]
+    fn a_song_without_words_says_where_to_get_them() {
+        let asked = Asked::default();
+        let host = player(&asked);
+        let (mut k, [a, ..]) = evening(&host);
+        let far = "http://127.0.0.1:5000/media/x.flac";
+        for (path, on_phone, why) in [(a.path.as_str(), false, T::NoLyrics), (&a.path, true, T::PhoneNoLyrics), (far, true, T::FarNoLyrics), (far, false, T::FarNoLyrics)] {
+            let mut song = sung_well().0;
+            song.lines.clear();
+            *lock(&k.shared.song) = (path.to_string(), Ready::Yes(Arc::new(song)));
+            k.on_phone = on_phone;
+            let (_, shown) = on_a_phone(&mut k, &format!(r#""state": "playing", "position": 6.0, "song": {{"path": "{path}"}}"#));
+            assert!(shown.contains(k.t(why)), "{path} on a phone: {on_phone}: {shown}");
+        }
+    }
+
+    #[test]
+    fn a_phone_hears_nothing_while_nobody_looks_or_it_is_not_allowed() {
+        let says = |answer: &str| Some(answer.to_string());
+        assert_eq!(allowed(Duration::ZERO, || says(r#"{"allowed": true}"#)), May::Listen);
+        assert_eq!(allowed(Duration::ZERO, || says(r#"{"allowed": false}"#)), May::NotYet);
+        // (a player that does not know the question, or is about to close)
+        assert_eq!(allowed(Duration::ZERO, || says(r#"{"error": "unknown"}"#)), May::Listen);
+        assert_eq!(allowed(Duration::ZERO, || None), May::Listen);
+        assert_eq!(allowed(AWAY * 2, || panic!("nobody looks at it")), May::Wait);
     }
 }

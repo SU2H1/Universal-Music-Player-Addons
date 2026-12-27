@@ -7,20 +7,20 @@ use ump_addon::json::{obj, Value};
 use crate::melody::{Melody, Note};
 use crate::score::{calm, hits, off, section, Judged, Sung, Technique, ON_BAR, SECTIONS, TECHNIQUES};
 use crate::text::{text, T};
-use crate::words::Line;
+use crate::words::{Line, Piece};
 
 /// The seconds a page of the pitch bar shows.
 const PAGE_S: f64 = 8.0;
 
 pub const WHITE: &str = "#ffffff";
 pub const SOFT: &str = "#ffffffb0";
-const PANEL: &str = "#0b1020b8";
+pub(crate) const PANEL: &str = "#0b1020b8";
 pub const GOOD: &str = "#ffd84a";
 const VOICE: &str = "#7df3ff";
 const NOW: &str = "#ffe14d";
 /// The lyrics: before and after they are sung.
 const TO_SING: &str = "#ffffff";
-const FILLED: &str = "#2f9bff";
+pub(crate) const FILLED: &str = "#2f9bff";
 const EDGE: &str = "#101426";
 
 pub fn num(v: f64) -> Value {
@@ -60,20 +60,23 @@ pub type Area = (f64, f64, f64, f64);
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Plan {
     /// the pitch bar
-    bar: Area,
+    pub(crate) bar: Area,
+    /// the techniques' four counters, the sections and the expression; the size of their letters
+    pub(crate) counts: [Area; 6],
+    pub(crate) small: f64,
     /// the song's own video, on which nothing may lie (None: it has none, or there is no room)
     pub video: Option<Area>,
     /// the middle of the two lines of lyrics, and the size of their letters
-    lines: [f64; 2],
-    letters: f64,
+    pub(crate) lines: [f64; 2],
+    pub(crate) letters: f64,
     /// the song's name and its artist before the first line
-    title: [f64; 2],
+    pub(crate) title: [f64; 2],
     /// a sentence about the microphone: its middle and its height
-    hint: (f64, f64),
+    pub(crate) hint: (f64, f64),
     /// a sentence where the lyrics would be
     pub words: f64,
     /// the seconds before a song that begins with singing
-    count: f64,
+    pub(crate) count: f64,
 }
 
 /// A video is never lower than this (YouTube allows no player below 200 points).
@@ -85,8 +88,15 @@ impl Plan {
     /// what a button takes of the lower edge.
     pub fn new(w: f64, h: f64, video: bool, hint: bool, below: f64) -> Plan {
         let size = saying(h);
+        // in a row under the pitch bar, or at the sides of the video
+        let row = h * 0.078;
+        let small = (row * 0.34).clamp(10.0, 24.0);
+        let (y, each) = (h * 0.332, w * 0.135);
+        let of = |i: usize| (w * 0.03 + i as f64 * (each + w * 0.008), y, each, row);
         let plain = Plan {
             bar: (w * 0.03, h * 0.045, w * 0.94, h * 0.27),
+            counts: [of(0), of(1), of(2), of(3), (w * 0.61, y, w * 0.17, row), (w * 0.79, y, w * 0.18, row)],
+            small,
             video: None,
             lines: [h * 0.60, h * 0.80],
             letters: h * 0.088,
@@ -115,9 +125,17 @@ impl Plan {
         if tall < LEAST {
             return plain;
         }
+        let (x, y) = ((w - wide) / 2.0, top + (room - tall) / 2.0);
+        let (left, between) = (w * 0.03, h * 0.014);
+        let each = x - left - h * 0.02;
+        let one = (tall - 3.0 * between) / 4.0;
+        let of = |i: usize| (left, y + i as f64 * (one + between), each, one);
+        let right = |y: f64| (w - left - each, y, each, 2.0 * one + between);
         Plan {
             bar,
-            video: Some(((w - wide) / 2.0, top + (room - tall) / 2.0, wide, tall)),
+            counts: [of(0), of(1), of(2), of(3), right(y), right(y + 2.0 * (one + between))],
+            small,
+            video: Some((x, y, wide, tall)),
             lines,
             letters,
             title: [words + h * 0.035, words + h * 0.09],
@@ -207,7 +225,7 @@ impl Paint {
     }
 
     /// A text with the edge of the lyrics, for one that lies on the picture itself.
-    fn outlined(&mut self, y: f64, size: f64, color: &str, text: &str) {
+    pub(crate) fn outlined(&mut self, y: f64, size: f64, color: &str, text: &str) {
         self.shapes.push(obj(vec![
             ("kind", s("lyric")),
             ("x", num(self.w * 0.5)),
@@ -264,7 +282,7 @@ impl Paint {
         }
     }
 
-    fn icon(&mut self, t: Technique, (x, y, w, h): Area, color: &str) {
+    pub(crate) fn icon(&mut self, t: Technique, (x, y, w, h): Area, color: &str) {
         let p = |points: &[(f64, f64)]| points.iter().map(|p| (x + p.0 * w, y + p.1 * h)).collect::<Vec<_>>();
         let points = match t {
             Technique::Scoop => p(&[(0.0, 0.95), (0.2, 0.85), (0.4, 0.45), (0.6, 0.2), (1.0, 0.15)]),
@@ -371,27 +389,9 @@ impl Paint {
         }
     }
 
-    /// The techniques' counts, the sections and the expression: in a row under the pitch bar, or
-    /// at the sides of the song's video.
+    /// The techniques' counts, the sections and the expression.
     pub fn counts(&mut self, plan: &Plan, judged: &Judged, notes: &[Note], now: f64) {
-        let (w, h) = (self.w, self.h);
-        let row = h * 0.078;
-        let size = (row * 0.34).clamp(10.0, 24.0);
-        let places: [Area; 6] = match plan.video {
-            None => {
-                let (y, each) = (h * 0.332, w * 0.135);
-                let of = |i: usize| (w * 0.03 + i as f64 * (each + w * 0.008), y, each, row);
-                [of(0), of(1), of(2), of(3), (w * 0.61, y, w * 0.17, row), (w * 0.79, y, w * 0.18, row)]
-            }
-            Some((x, y, _, tall)) => {
-                let (left, gap) = (w * 0.03, h * 0.014);
-                let each = x - left - h * 0.02;
-                let one = (tall - 3.0 * gap) / 4.0;
-                let of = |i: usize| (left, y + i as f64 * (one + gap), each, one);
-                let right = w - left - each;
-                [of(0), of(1), of(2), of(3), (right, y, each, 2.0 * one + gap), (right, y + 2.0 * (one + gap), each, 2.0 * one + gap)]
-            }
-        };
+        let (places, size) = (plan.counts, plan.small);
         let names = [T::Scoop, T::Kobushi, T::Fall, T::Vibrato];
         for ((t, name), (x, y, each, tall)) in TECHNIQUES.iter().zip(names).zip(places) {
             self.rect((x, y, each, tall), 8.0, PANEL);
@@ -446,28 +446,36 @@ impl Paint {
     /// The two lines to sing: the first on the left, the second on the right.
     pub fn lyrics(&mut self, plan: &Plan, lines: &[Line], now: f64) {
         for (i, side) in shown(lines, now) {
-            let l = &lines[i];
-            let runs = l
-                .pieces
-                .iter()
-                .map(|p| {
-                    let f = if now >= p.end { 1.0 } else { ((now - p.start) / (p.end - p.start).max(1e-6)).clamp(0.0, 1.0) };
-                    obj(vec![("text", s(&p.text)), ("ruby", s(&p.ruby)), ("fill", num(f))])
-                })
-                .collect();
-            self.shapes.push(obj(vec![
-                ("kind", s("lyric")),
-                ("x", num(if side == 0 { self.w * 0.06 } else { self.w * 0.94 })),
-                ("y", num(self.top + plan.lines[side])),
-                ("w", num(self.w * 0.88)),
-                ("size", num(plan.letters)),
-                ("align", s(if side == 0 { "left" } else { "right" })),
-                ("from", s(TO_SING)),
-                ("to", s(FILLED)),
-                ("edge", s(EDGE)),
-                ("runs", Value::Arr(runs)),
-            ]));
+            let x = if side == 0 { self.w * 0.06 } else { self.w * 0.94 };
+            self.lyric((x, plan.lines[side], self.w * 0.88), plan.letters, side == 1, &lines[i].pieces, now);
         }
+    }
+
+    /// Pieces of a line in one row, filled as far as they are sung: `y` is the middle of their
+    /// letters, `x` the left end of the row (`right`: its right end).
+    pub(crate) fn lyric(&mut self, (x, y, wide): (f64, f64, f64), letters: f64, right: bool, pieces: &[Piece], now: f64) {
+        let runs = pieces
+            .iter()
+            .enumerate()
+            .map(|(i, p)| {
+                let f = if now >= p.end { 1.0 } else { ((now - p.start) / (p.end - p.start).max(1e-6)).clamp(0.0, 1.0) };
+                // (the row ends with its last letter, not with the space after it)
+                let text = if i + 1 == pieces.len() { p.text.trim_end() } else { &p.text };
+                obj(vec![("text", s(text)), ("ruby", s(&p.ruby)), ("fill", num(f))])
+            })
+            .collect();
+        self.shapes.push(obj(vec![
+            ("kind", s("lyric")),
+            ("x", num(x)),
+            ("y", num(self.top + y)),
+            ("w", num(wide)),
+            ("size", num(letters)),
+            ("align", s(if right { "right" } else { "left" })),
+            ("from", s(TO_SING)),
+            ("to", s(FILLED)),
+            ("edge", s(EDGE)),
+            ("runs", Value::Arr(runs)),
+        ]));
     }
 
     /// The result; `beside`: what it is next to the song's other scores (`look::compared()`).
@@ -520,7 +528,7 @@ impl Paint {
 
 /// The lines on the screen at a moment, each with its side: a line stays until the one after
 /// it is being sung, and in a long pause the next ones come five seconds before.
-fn shown(lines: &[Line], now: f64) -> Vec<(usize, usize)> {
+pub(crate) fn shown(lines: &[Line], now: f64) -> Vec<(usize, usize)> {
     let next = lines.partition_point(|l| l.start <= now);
     let mut out = vec![];
     if let Some(i) = next.checked_sub(1) {

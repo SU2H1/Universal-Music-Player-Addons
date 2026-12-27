@@ -23,6 +23,7 @@ jobs:
     outputs:
       any: ${{ steps.plan.outputs.any }}
       new: ${{ steps.plan.outputs.new }}
+      phone: ${{ steps.plan.outputs.phone }}
     steps:
       - uses: actions/checkout@v5
       - uses: actions/setup-python@v6
@@ -107,10 +108,46 @@ jobs:
           path: out/*
           if-no-files-found: ignore
 
+  # For the player's Android app, only the add-ons made for it (`phone` in their Cargo.toml).
+  # Nothing here runs a phone's file: the same add-on built for this computer tells its
+  # description, and `collect` checks what the phone's file needs.  Android 8.0 as the app.
+  build-android:
+    name: Build android-arm64
+    needs: plan
+    if: needs.plan.outputs.phone != ''
+    runs-on: ubuntu-24.04
+    env:
+      PACKAGES: ${{ needs.plan.outputs.phone }}
+    steps:
+      - uses: actions/checkout@v5
+      - uses: actions/setup-python@v6
+        with:
+          python-version: "3.12"
+      - run: sudo apt-get update -q && sudo apt-get install -y -q libasound2-dev
+      - run: rustup toolchain install stable --profile minimal && rustup default stable && rustup target add aarch64-linux-android
+      - run: python tools/addon.py prepare
+      - name: Build for the phone
+        run: |
+          tools="$ANDROID_NDK_HOME/toolchains/llvm/prebuilt/linux-x86_64/bin"
+          export CC_aarch64_linux_android="$tools/aarch64-linux-android26-clang"
+          export CXX_aarch64_linux_android="$tools/aarch64-linux-android26-clang++"
+          export AR_aarch64_linux_android="$tools/llvm-ar"
+          export CARGO_TARGET_AARCH64_LINUX_ANDROID_LINKER="$CC_aarch64_linux_android"
+          export CARGO_TARGET_AARCH64_LINUX_ANDROID_RUSTFLAGS="-C link-arg=-Wl,-z,max-page-size=16384 -C link-arg=-Wl,--no-undefined"
+          cargo build --release --locked $PACKAGES --target aarch64-linux-android
+      - run: cargo build --release --locked $PACKAGES
+      - run: python tools/addon.py collect --platform android-arm64 --target target/aarch64-linux-android/release --loadable target/release
+      - uses: actions/upload-artifact@v5
+        with:
+          name: addons-android-arm64
+          path: out/*
+          if-no-files-found: ignore
+
   publish:
     name: Publish new versions
-    needs: [plan, build, build-linux]
-    if: github.event_name == 'push' && github.ref == 'refs/heads/main' && needs.plan.outputs.new != ''
+    needs: [plan, build, build-linux, build-android]
+    # (build-android is skipped when no add-on is made for the phone)
+    if: ${{ !failure() && !cancelled() && github.event_name == 'push' && github.ref == 'refs/heads/main' && needs.plan.outputs.new != '' }}
     runs-on: ubuntu-latest
     concurrency: publish
     permissions:

@@ -50,6 +50,8 @@ pub enum T {
     Another,
     Current,
     NoLyrics,
+    PhoneNoLyrics,
+    FarNoLyrics,
     NoNotes,
     TooLong,
     NoMic,
@@ -101,6 +103,11 @@ pub enum T {
     ClearSearch,
     NotOpen,
     OpenThere,
+    Allow,
+    PhoneMic,
+    Headphones,
+    Options,
+    NoAnswer,
 }
 
 pub fn text(ja: bool, t: T) -> &'static str {
@@ -161,6 +168,8 @@ pub fn text(ja: bool, t: T) -> &'static str {
         T::Another => ("Choose a song", "曲を選ぶ"),
         T::Current => ("Sing the current song", "今の曲を歌う"),
         T::NoLyrics => ("This song has no synced lyrics. Download them in its menu, then sing again.", "この曲には同期歌詞がありません。曲のメニューでダウンロードしてから、もう一度歌ってください。"),
+        T::PhoneNoLyrics => ("This song has no synced lyrics. Get them under Properties in its menu, then sing again.", "この曲には同期歌詞がありません。曲のメニューの「プロパティ」で取得してから、もう一度歌ってください。"),
+        T::FarNoLyrics => ("This song has no synced lyrics. Get them on the computer that has the song, then sing again.", "この曲には同期歌詞がありません。曲が入っているコンピューターで取得してから、もう一度歌ってください。"),
         T::NoNotes => ("No singing was found in this song, so it cannot be scored.", "この曲には歌声が見つからなかったため、採点できません。"),
         T::TooLong => ("Songs longer than 20 minutes cannot be sung.", "20分より長い曲は歌えません。"),
         T::NoMic => ("No microphone was found. Connect one to be scored.", "マイクが見つかりません。採点するには接続してください。"),
@@ -193,8 +202,8 @@ pub fn text(ja: bool, t: T) -> &'static str {
         T::Failed => ("The song could not be prepared.", "曲を準備できませんでした。"),
         T::NoData => ("This copy of the add-on was built without its voice model.", "このアドオンには歌声を分けるモデルが入っていません。"),
         T::About => (
-            "Turns any song into karaoke: takes out the vocals, shows the synced lyrics with readings, and scores your singing by pitch, timing and technique. Songs can be reserved, and a paired phone can be the remote. The microphone's sound stays on this computer.",
-            "どの曲もカラオケにします。歌声を取り除き、ふりがな付きの同期歌詞を表示し、音程・リズム・テクニックで採点します。曲の予約ができ、ペアリングしたスマートフォンをリモコンとして使えます。マイクの音はこのコンピューターの外に出ません。",
+            "Turns any song into karaoke: takes out the vocals, shows the synced lyrics with readings, and scores your singing by pitch, timing and technique. Songs can be reserved, and on a computer a paired phone can be the remote. The microphone's sound never leaves this device.",
+            "どの曲もカラオケにします。歌声を取り除き、ふりがな付きの同期歌詞を表示し、音程・リズム・テクニックで採点します。曲の予約ができ、コンピューターではペアリングしたスマートフォンをリモコンとして使えます。マイクの音はこの端末の外に出ません。",
         ),
         T::Reserve => ("Reserve", "予約"),
         T::Reserved => ("Reserved", "予約済"),
@@ -217,6 +226,14 @@ pub fn text(ja: bool, t: T) -> &'static str {
         T::ClearSearch => ("Clear", "消去"),
         T::NotOpen => ("Karaoke is not open on the computer.", "コンピューターでカラオケが開いていません。"),
         T::OpenThere => ("Open Karaoke there", "コンピューターで開く"),
+        T::Allow => ("Allow the microphone", "マイクを許可する"),
+        T::PhoneMic => ("Allow the microphone, and your singing is scored.", "マイクを許可すると、歌声を採点できます。"),
+        T::Headphones => ("With headphones, the microphone hears only you.", "ヘッドホンを使うと、マイクにはあなたの歌声だけが入ります。"),
+        T::Options => ("Settings", "設定"),
+        T::NoAnswer => (
+            "The other computer did not give the song's lyrics. Check the connection, then choose the song again.",
+            "もう一台のコンピューターから歌詞を受け取れませんでした。接続を確認して、もう一度曲を選んでください。",
+        ),
     };
     if ja {
         jp

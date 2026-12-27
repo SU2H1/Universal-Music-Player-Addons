@@ -164,6 +164,7 @@ pub(crate) enum Icon {
     Plus,
     Up,
     Queue,
+    Sliders,
 }
 
 /// What the bar below the lyrics shows.
@@ -351,18 +352,25 @@ impl Paint {
                 lines = vec![at(&[(0.0, 0.12), (1.0, 0.12)]), at(&[(0.0, 0.48), (0.75, 0.48)]), at(&[(0.0, 0.84), (0.4, 0.84)])];
                 lines.extend([at(&[(0.76, 0.62), (0.76, 1.08)]), at(&[(0.53, 0.85), (0.99, 0.85)])]);
             }
+            Icon::Sliders => {
+                for (at_x, at_y) in [(0.7, 0.12), (0.28, 0.5), (0.62, 0.88)] {
+                    self.circle(x + w * at_x, y + h * at_y, h * 0.15, color);
+                    lines.push(at(&[(0.0, at_y), (1.0, at_y)]));
+                }
+            }
         }
         for l in lines {
             self.path(&l, color, thick);
         }
     }
 
-    /// The hall behind the list: dark, with lights falling from above.
-    fn hall(&mut self) {
+    /// The hall behind the list: dark, with lights falling from above.  `more`: how far the display
+    /// goes on around the screen.
+    pub(crate) fn hall(&mut self, more: f64) {
         let (w, h) = self.full;
-        self.rect((0.0, 0.0, w, h), 0.0, "#090d20d9");
+        self.rect((-more, -more, w + 2.0 * more, h + 2.0 * more), 0.0, "#090d20d9");
         for (from, to, wide, color) in [(0.12, 0.34, 0.2, "#2f9bff0d"), (0.38, 0.2, 0.16, "#b46bff0b"), (0.66, 0.84, 0.18, "#ff5fa20b"), (0.9, 0.66, 0.2, "#ffd84a08")] {
-            self.solid(&[(w * from - 6.0, 0.0), (w * from + 6.0, 0.0), (w * (to + wide), h), (w * (to - wide), h)], color);
+            self.solid(&[(w * from - 6.0, -more), (w * from + 6.0, -more), (w * (to + wide), h + more), (w * (to - wide), h + more)], color);
         }
     }
 
@@ -397,7 +405,7 @@ impl Paint {
     /// The list of songs with its search box; `waiting`: the song below it with the key and the
     /// name of its button; `of`: a song's scores, and its place among the reserved ones.
     pub fn choice<'a>(&mut self, grid: &Grid, query: &str, found: Option<&Found>, waiting: Option<(&Entry, &str, T)>, of: &dyn Fn(&Entry) -> (Vec<&'a Score>, Option<usize>)) {
-        self.hall();
+        self.hall(0.0);
         let u = self.whole();
         let (w, h) = self.full;
         let y = (TOP + 14.0) * u;

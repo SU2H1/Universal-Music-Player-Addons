@@ -4,7 +4,7 @@ This repository holds the add-ons for [Universal Music Player](https://github.co
 
 ## Installing an add-on
 
-Open **Settings → Add-ons → Browse add-ons…** in the player and press **Install**. The player downloads the file for your computer, checks it against the list in this repository, tries it in a separate process and switches it on. When a newer version is listed, the same window offers **Update to …**. The browser reads this repository in the versions of the player after 2.40.0; an add-on that needs a newer player than yours says so there.
+Open **Settings → Add-ons → Browse add-ons…** in the player and press **Install**. The player downloads the file for your computer, checks it against the list in this repository, tries it in a separate process and switches it on. When a newer version is listed, the same window offers **Update to …**. The Android app has the same list (**Settings → Add-ons → Browse add-ons…**), with the add-ons that are made for a phone too. The browser reads this repository in the versions of the player after 2.40.0; an add-on that needs a newer player than yours says so there.
 
 You can also download a file from [Releases](https://github.com/SU2H1/Universal-Music-Player-Addons/releases) and install it with **Settings → Add-ons → Install from file…**. An add-on runs inside the player with the player's rights, so it can read and change your files. Install only add-ons you trust.
 
@@ -36,7 +36,8 @@ publish = false
 
 [package.metadata.addon]
 player = "2.41.0"   # the oldest version of the player it works in
-# platforms = ["windows-x64"]   # only when it is not made for all four
+# platforms = ["windows-x64"]   # only when it is not made for all four kinds of computer
+# phone = "1.17.0"   # only when it is made for the Android app too: the oldest version of the app it works in
 
 [lib]
 name = "ump_<name>"
@@ -50,11 +51,13 @@ The `version` in the add-on's own description (`info`) must be the same as in `C
 
 An add-on that carries files too big for this repository has a `prepare.py` (Python's standard library only) that fetches them, checks their SHA-256 and leaves them in a folder its `.gitignore` names. The workflow runs it before the tests and the build, and `python3 tools/addon.py prepare` does it on your computer.
 
+An add-on with a screen suits a phone when it keeps to [A stage on a phone](https://github.com/SU2H1/Universal-Music-Player/blob/main/docs/components.md#a-stage-on-a-phone-android-app-117). With `phone` in its `Cargo.toml` the workflow builds it for Android as well, and the app's list offers it from that version of the app on. The desktop version `player` counts on the phone too, because each version of the app is made from one.
+
 Run `cargo test --release` and `cargo build --release`, try the library from `target/release` with **Install from file…**, commit `Cargo.lock` with your change and open a pull request. `cargo update -p ump-addon` moves the kit to the newest one in the player's `main` branch.
 
 ## Publishing a version
 
-Raise `version` in the add-on's `Cargo.toml` and merge it into `main`. When every build has passed, the workflow publishes a release with the tag `<name>-v<version>` and writes the new version into `index.json`. The files are for Windows x64, macOS on Apple Silicon (12 or newer), and Linux x64 and arm64 (glibc 2.28 or newer), as the player's own packages are. A file can be at most 192 MB, and above 64 MB the add-on needs player 2.50.0 or later, since older players leave it out. A change without a new version is tested but not published.
+Raise `version` in the add-on's `Cargo.toml` and merge it into `main`. When every build has passed, the workflow publishes a release with the tag `<name>-v<version>` and writes the new version into `index.json`. The files are for Windows x64, macOS on Apple Silicon (12 or newer), and Linux x64 and arm64 (glibc 2.28 or newer), as the player's own packages are, and with `phone` also for Android (8.0 or newer, 64-bit ARM). Android's system libraries are all that such a file may need, and the workflow checks that. A file can be at most 192 MB, and above 64 MB the add-on needs player 2.50.0 or later, since older players leave it out. A change without a new version is tested but not published.
 
 ## Licence
 

@@ -10,7 +10,9 @@ An add-on is a folder of addons/ with a Rust crate.  Its Cargo.toml says which p
 
   [package.metadata.addon]
   player = "2.41.0"                     the oldest version of the player it works in
-  platforms = ["windows-x64", ...]      only when it is not made for every platform
+  platforms = ["windows-x64", ...]      only when it is not made for every computer
+  phone = "1.17.0"                      only when it is made for the player's Android app as well:
+                                        the oldest version of the app it works in
 
 Everything else in index.json comes from the add-on itself: `collect` loads the built library
 as the player does and reads its description.  A library built for another kind of processor
@@ -38,10 +40,14 @@ API_VERSION = 1
 MAX_FILE_BYTES = 192 << 20
 ID = re.compile(r"[a-z0-9][a-z0-9._-]{0,63}")
 VERSION = re.compile(r"\d+(\.\d+){1,2}")
-PLATFORMS = {"windows-x64": ("", ".dll"), "macos-arm64": ("lib", ".dylib"),
+COMPUTERS = {"windows-x64": ("", ".dll"), "macos-arm64": ("lib", ".dylib"),
              "linux-x64": ("lib", ".so"), "linux-arm64": ("lib", ".so")}
+PHONE = "android-arm64"
+PLATFORMS = {**COMPUTERS, PHONE: ("lib", ".so")}
 MAX_GLIBC = (2, 28)
 MAX_MACOS = (12, 0)
+# what every Android phone from the app's oldest version (8.0) on has for a library to use
+PHONE_HAS = {"libc.so", "libm.so", "libdl.so", "liblog.so", "libandroid.so", "libaaudio.so"}
 
 
 class Problem(Exception):
@@ -61,18 +67,21 @@ def addons(root=ROOT):
         package = cargo["package"]
         meta = package.get("metadata", {}).get("addon", {})
         version, player = package.get("version"), meta.get("player", "")
-        platforms = meta.get("platforms", list(PLATFORMS))
+        phone = meta.get("phone", "")
+        platforms = meta.get("platforms", list(COMPUTERS))
         if not re.fullmatch(r"[a-z0-9][a-z0-9-]*", name):
             raise Problem(f"addons/{name}: a folder's name has only lower-case letters, digits and hyphens.")
         if not isinstance(version, str) or not VERSION.fullmatch(version):
             raise Problem(f"addons/{name}: Cargo.toml needs a version of its own, such as 1.0.0.")
         if not VERSION.fullmatch(player):
             raise Problem(f'addons/{name}: Cargo.toml needs player = "X.Y.Z" under [package.metadata.addon].')
-        if not platforms or set(platforms) - set(PLATFORMS):
-            raise Problem(f"addons/{name}: platforms can be {', '.join(PLATFORMS)}.")
+        if not platforms or set(platforms) - set(COMPUTERS):
+            raise Problem(f"addons/{name}: platforms can be {', '.join(COMPUTERS)}.")
+        if phone and not VERSION.fullmatch(phone):
+            raise Problem(f'addons/{name}: phone = "X.Y.Z" names the oldest version of the Android app it works in.')
         library = cargo.get("lib", {}).get("name") or package["name"].replace("-", "_")
-        out.append({"name": name, "version": version, "player": player,
-                    "platforms": platforms, "library": library})
+        out.append({"name": name, "version": version, "player": player, "phone": phone, "package": package["name"],
+                    "platforms": platforms + [PHONE] * bool(phone), "library": library})
     return out
 
 
@@ -95,6 +104,12 @@ def listed(index, addon):
 
 def file_name(addon, platform):
     return f"{addon['name']}-{addon['version']}-{platform}{PLATFORMS[platform][1]}"
+
+
+def key_of(addon, platform):
+    """The file's key in index.json.  The phone's app has versions of its own: a key with one says
+    which it needs, and an app too old for add-ons that show something there passes it over."""
+    return f"{platform} {addon['phone']}" if platform == PHONE else platform
 
 
 def prepare():
@@ -160,6 +175,17 @@ def check_system(path, platform):
             raise Problem(f"{path.name} is made for {', '.join(archs)}, not for arm64.")
         if subprocess.run(["codesign", "--verify", "--strict", str(path)]).returncode != 0:
             raise Problem(f"{path.name} is not signed, so Apple Silicon would refuse it.")
+    elif platform == PHONE:
+        told = output_of("readelf", "-hldW", str(path))
+        if not re.search(r"Machine:\s+AArch64", told):
+            raise Problem(f"{path.name} is not made for a phone's processor.")
+        more = set(re.findall(r"\(NEEDED\).*\[(.+?)\]", told)) - PHONE_HAS
+        if more:
+            raise Problem(f"{path.name} needs {', '.join(sorted(more))}, which a phone does not have.")
+        # (phones with pages of 16 KB load nothing that is laid out for smaller ones)
+        steps = [int(a, 16) for a in re.findall(r"^\s+LOAD\s.*\s(0x[0-9a-f]+)$", told, re.M)]
+        if not steps or min(steps) < 0x4000:
+            raise Problem(f"{path.name} is not laid out for memory pages of 16 KB.")
 
 
 def check_info(addon, info):
@@ -204,7 +230,7 @@ def entry(addon, files):
         path = files / file_name(addon, platform)
         data = path.read_bytes()
         infos.append(json.loads(path.with_name(path.name + ".json").read_text(encoding="utf-8")))
-        downloads[platform] = {
+        downloads[key_of(addon, platform)] = {
             "url": f"https://github.com/{REPOSITORY}/releases/download/{tag_of(addon)}/{path.name}",
             "sha256": hashlib.sha256(data).hexdigest(), "size": len(data)}
     info = infos[0]
@@ -223,7 +249,8 @@ def with_entry(index, new):
 
 
 def notes(addon, new):
-    text = (f"{new['description']}\n\nNeeds Universal Music Player {addon['player']} or newer. Install it in the player: "
+    phone = f" (on Android the app {addon['phone']} or newer)" if addon.get("phone") else ""
+    text = (f"{new['description']}\n\nNeeds Universal Music Player {addon['player']} or newer{phone}. Install it in the player: "
             "**Settings → Add-ons → Browse add-ons…**\n")
     changes = ROOT / "addons" / addon["name"] / "CHANGES.md"
     if changes.is_file():
@@ -284,7 +311,8 @@ def main():
             index = read_index(INDEX.read_text(encoding="utf-8"))
             every = addons()
             new = [tag_of(a) for a in every if not listed(index, a)]
-            print(f"any={str(bool(every)).lower()}\nnew={' '.join(new)}")
+            phone = [f"-p {a['package']}" for a in every if a["phone"]]
+            print(f"any={str(bool(every)).lower()}\nnew={' '.join(new)}\nphone={' '.join(phone)}")
         elif args.command == "prepare":
             prepare()
         elif args.command == "collect":

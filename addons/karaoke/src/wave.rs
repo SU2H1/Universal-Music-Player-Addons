@@ -31,7 +31,12 @@ pub fn command(program: &str) -> Command {
 
 /// The song at `path` as interleaved stereo at `RATE` (Err: what FFmpeg said).
 pub fn decode(ffmpeg: &str, path: &str, work: &Work) -> Result<Vec<f32>, String> {
-    let mut child = command(ffmpeg)
+    let mut ffmpeg = command(ffmpeg);
+    // (a song of another computer has an address of the player's own, which no proxy knows)
+    for name in ["http_proxy", "HTTP_PROXY", "all_proxy", "ALL_PROXY"] {
+        ffmpeg.env_remove(name);
+    }
+    let mut child = ffmpeg
         .args(["-v", "error", "-nostdin", "-i"])
         .arg(path)
         .args(["-map", "0:a:0", "-vn", "-ac", "2", "-ar", &RATE.to_string()])
@@ -120,5 +125,87 @@ impl Fft {
             last.im = 0.0;
         }
         let _ = self.back.process_with_scratch(x, out, &mut self.b);
+    }
+}
+
+/// Brings one channel from a rate to another, sample by sample.
+pub struct Resampler {
+    /// the way from one sample to the next, in samples of the old rate
+    step: f64,
+    /// the last samples, and where the next one of the new rate is among them
+    kept: Vec<f32>,
+    at: f64,
+    /// what the samples around a place count, for `PARTS` places between two of them
+    counts: Vec<f32>,
+    reach: usize,
+}
+
+const PARTS: usize = 256;
+
+impl Resampler {
+    pub fn new(from: u32, to: u32) -> Resampler {
+        let step = from.max(1) as f64 / to.max(1) as f64;
+        // (what the new rate has no place for is left out)
+        let cut = 0.92 / step.max(1.0);
+        let reach = (8.0 * step.max(1.0)).ceil() as usize;
+        let mut counts = vec![];
+        for part in 0..=PARTS {
+            let row: Vec<f64> = (0..2 * reach)
+                .map(|i| {
+                    let away = i as f64 - (reach - 1) as f64 - part as f64 / PARTS as f64;
+                    let wave = std::f64::consts::PI * away * cut;
+                    let sinc = if wave.abs() < 1e-9 { 1.0 } else { wave.sin() / wave };
+                    sinc * (std::f64::consts::FRAC_PI_2 * away / reach as f64).cos().powi(2)
+                })
+                .collect();
+            let sum: f64 = row.iter().sum();
+            counts.extend(row.iter().map(|r| (r / sum) as f32));
+        }
+        let mut kept = Vec::with_capacity(Resampler::MOST + 1);
+        kept.resize(reach - 1, 0.0);
+        Resampler { step, kept, at: (reach - 1) as f64, counts, reach }
+    }
+
+    const MOST: usize = 1 << 14;
+
+    pub fn put(&mut self, x: f32, out: &mut Vec<f32>) {
+        self.kept.push(x);
+        while self.at as usize + self.reach < self.kept.len() {
+            let first = self.at as usize + 1 - self.reach;
+            let part = (self.at.fract() * PARTS as f64).round() as usize;
+            let counts = &self.counts[part * 2 * self.reach..][..2 * self.reach];
+            out.push(self.kept[first..].iter().zip(counts).map(|(k, c)| k * c).sum());
+            self.at += self.step;
+        }
+        if self.kept.len() == Resampler::MOST {
+            // (before the first one that is still needed)
+            let gone = self.at as usize + 1 - self.reach;
+            self.kept.drain(..gone);
+            self.at -= gone as f64;
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_tone_stays_the_same_at_another_rate() {
+        const TO: u32 = 22_050;
+        for from in [16_000, 44_100, 48_000, 96_000, 192_000] {
+            // (what is too high for the new rate is gone)
+            for (hz, much) in [(100.0, 1.0f32), (5_000.0, 1.0), (15_000.0, 0.0)] {
+                if hz > from as f32 * 0.4 {
+                    continue;
+                }
+                let tone = |i: usize, rate: u32| (i as f64 * hz as f64 * std::f64::consts::TAU / rate as f64).sin() as f32;
+                let (mut r, mut out) = (Resampler::new(from, TO), vec![]);
+                (0..from as usize / 2).for_each(|i| r.put(tone(i, from), &mut out));
+                assert!((out.len() as i64 - TO as i64 / 2).abs() < 12, "{from}: {}", out.len());
+                let off = (100..out.len()).map(|i| (out[i] - much * tone(i, TO)).abs()).fold(0.0, f32::max);
+                assert!(off < 0.02, "{hz} Hz from {from}: {off}");
+            }
+        }
     }
 }
