@@ -12,7 +12,7 @@
 
 You cannot hear your own voice from the phone, and there is no video or picture of your own behind the lyrics there.
 
-**On a computer too:** the display stays on while you sing (with the player 2.53.0 or later), a song that has just been chosen shows its own length from the beginning, and Karaoke takes about 110 MB less memory once a song is prepared.
+**On a computer too:** the display stays on while you sing (with the player 2.53.0 or later), a song that has just been chosen shows its own length from the beginning, the notes move evenly and your voice stays in its place where headphones or speakers take the song in large pieces, as wireless ones do, and Karaoke takes about 110 MB less memory once a song is prepared.
 
 Singing on a phone needs the Android app 1.17.0 or later.
 

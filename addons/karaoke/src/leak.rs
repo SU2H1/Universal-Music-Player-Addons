@@ -732,7 +732,9 @@ fn arrives(heard: &[f32], song: &[f32]) -> Option<usize> {
 #[cfg(all(test, karaoke_data))]
 mod tests {
     use super::*;
+    use crate::mic::Clock;
     use crate::pitch::tests::sing;
+    use std::time::{Duration, Instant};
 
     /// (as `sound::late`)
     const LATE_S: f64 = 0.0929;
@@ -786,6 +788,11 @@ mod tests {
 
     /// The line that is heard, with its second of the song.
     fn line(song: &[Vec<f32>; 2], mic: &[f32], jump: Option<f64>) -> (Vec<(f64, Option<f32>)>, Option<f64>) {
+        line_by(song, mic, jump, &mut |now| Some(now))
+    }
+
+    /// ... where `clock` says at which second the song is.
+    fn line_by(song: &[Vec<f32>; 2], mic: &[f32], jump: Option<f64>, clock: &mut dyn FnMut(f64) -> Option<f64>) -> (Vec<(f64, Option<f32>)>, Option<f64>) {
         let played: Arc<Mutex<Played>> = Arc::default();
         let mut leak = Leak::new(played.clone());
         let mut live = Live::new(RATE, crate::heights());
@@ -805,7 +812,7 @@ mod tests {
                 played.lock().unwrap().put(&both, 2, RATE, seconds(given) + by, LATE_S);
                 given = end;
             }
-            leak.hear(x, Some(now - LATE_S + by), &mut live, &mut |at, h| {
+            leak.hear(x, clock(now).map(|s| s - LATE_S + by), &mut live, &mut |at, h| {
                 while out.last().is_some_and(|o| o.0 >= at) {
                     out.pop();
                 }
@@ -857,6 +864,32 @@ mod tests {
         let (sung, still) = right(&after, 0.0);
         assert!(after.len() > 200 && sung > 0.85 && still < 0.05, "{} {sung} {still}", after.len());
         assert!(heard.windows(2).all(|w| w[1].0 > w[0].0));
+    }
+
+    /// Wireless headphones, and some phones' own speakers, take the song in large pieces, and the
+    /// player only knows of those.
+    #[test]
+    fn the_singer_is_heard_where_the_speakers_take_large_pieces() {
+        let song = song(8.0);
+        let voice = sing(RATE, 8.0, tune);
+        let loud = leaks(&song);
+        for (piece, mic) in [(0.3, with(&voice, &vec![0.0; voice.len()])), (0.2, with(&loud, &voice))] {
+            let began = Instant::now();
+            let mut told = Clock::new();
+            let mut pictures = 0;
+            let mut clock = |now: f64| {
+                while pictures as f64 * 0.033 <= now {
+                    let t = pictures as f64 * 0.033;
+                    told.tell(((t / piece).floor() + 0.5) * piece, began + Duration::from_secs_f64(t), true);
+                    pictures += 1;
+                }
+                told.song(began + Duration::from_secs_f64(now))
+            };
+            let (heard, _) = line_by(&song, &mic, None, &mut clock);
+            let (sung, still) = right(&heard, 1.0);
+            let many = heard.iter().filter(|h| h.0 > 1.0).count();
+            assert!(many > 550 && sung > 0.9 && still < 0.1, "{piece}: {many} {sung} {still}");
+        }
     }
 
     #[test]

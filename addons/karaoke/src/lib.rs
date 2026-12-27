@@ -713,7 +713,7 @@ impl Karaoke {
             if !on_phone {
                 return May::Listen;
             }
-            let seen = lock(&seen.clock).when.elapsed();
+            let seen = lock(&seen.clock).age();
             allowed(seen, || player.with(|host| host.call(r#"{"call":"microphone"}"#)).flatten())
         };
         // (what a phone's microphone hears cannot be played by an add-on)
@@ -756,7 +756,7 @@ impl Karaoke {
         } else {
             self.mic = None;
             self.sound = None;
-            lock(&self.shared.clock).runs = false;
+            lock(&self.shared.clock).stop();
         }
         self.ask("sound_active", vec![("active", on.into())]);
     }
@@ -947,7 +947,7 @@ impl Karaoke {
             let back = !own.is_empty() && self.resting && playing && heard == own;
             self.resting |= !playing;
             if !back {
-                lock(&self.shared.clock).runs = false;
+                lock(&self.shared.clock).stop();
                 return self.list(p, m, &own, song.map(Entry::read));
             }
             // (the keyboard's Play goes back to the song)
@@ -1014,7 +1014,7 @@ impl Karaoke {
         let rate = self.shared.rate.load(Ordering::Relaxed);
         let now = if left > 0.0 { -left } else { position - if rate > 0 { sound::late(rate) } else { 0.0 } };
         let singing = matches!(is, Is::Ready(_)) && self.begun && playing && !self.finished;
-        *lock(&self.shared.clock) = Clock { at: now, when: Instant::now(), runs: singing };
+        let now = lock(&self.shared.clock).tell(now, Instant::now(), singing);
         if singing && !ended {
             self.after = None;
         }
@@ -1540,7 +1540,7 @@ impl Karaoke {
                 }
             }
             "skip" => {
-                let now = lock(&self.shared.clock).at;
+                let now = lock(&self.shared.clock).at();
                 match self.skip(now) {
                     Some(Skip::To(at)) => {
                         self.ask("seek", vec![("position", at.into())]);
@@ -1618,7 +1618,7 @@ impl Karaoke {
             self.after.get_or_insert_with(|| Instant::now() + SHORTLY);
             return;
         }
-        let at = lock(&self.shared.clock).at;
+        let at = lock(&self.shared.clock).at();
         self.judged_at = None;
         self.judge(&song, at, false);
         self.over(&song, at);
@@ -2050,7 +2050,7 @@ mod tests {
         let left = k.waits.unwrap().left();
         assert!((1.5..=2.4).contains(&left), "{left}");
         assert_eq!(frame(&mut k, "playing", 0.4), ["pause"]);
-        let clock = lock(&k.shared.clock).at;
+        let clock = lock(&k.shared.clock).at();
         assert!((-2.4..-1.5).contains(&clock), "{clock}");
         // then it plays, once
         let over = Wait { until: Some(Instant::now()), ..Wait::new(2.4) };

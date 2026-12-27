@@ -18,24 +18,67 @@ use crate::wave::Resampler;
 /// The rate the microphone's pitch is looked for at.
 pub const RATE: u32 = 22_050;
 
-/// Where the song is: told by the player, going on by itself in between.
+/// Where the song is.  The player tells it with every picture, but all it knows is how much of the
+/// song the speakers took, and they take it in pieces: of 10 ms on a computer, of 100 ms and more
+/// on a phone (wireless headphones).  So the song goes on with the time here, along the middle of
+/// what is told.
 #[derive(Clone, Copy, Debug)]
 pub struct Clock {
-    pub at: f64,
-    pub when: Instant,
-    pub runs: bool,
+    at: f64,
+    when: Instant,
+    runs: bool,
+    /// what the player told last
+    told: f64,
+    /// how many times it did since the song moves (0: it does not move yet)
+    times: u32,
 }
+
+/// What is told further away than this is a jump: no speakers take such pieces.
+const JUMP_S: f64 = 0.35;
+/// So long what was told counts, in seconds.
+const EVEN_S: f64 = 0.7;
 
 impl Clock {
     pub fn new() -> Clock {
-        Clock { at: 0.0, when: Instant::now(), runs: false }
+        Clock { at: 0.0, when: Instant::now(), runs: false, told: 0.0, times: 0 }
+    }
+
+    /// The player tells the song's second, and whether it plays; where the song is, then.
+    pub fn tell(&mut self, told: f64, when: Instant, runs: bool) -> f64 {
+        let since = when.saturating_duration_since(self.when).as_secs_f64();
+        let goes = self.at + since;
+        // (a song that plays never goes back by itself)
+        if !runs || !self.runs || told < self.told || (self.times > 0 && (told - goes).abs() > JUMP_S) {
+            (self.at, self.times) = (told, 0);
+        } else if self.times > 0 || told > self.told {
+            self.times = self.times.saturating_add(1);
+            let share = (1.0 / self.times as f64).max(1.0 - (-since / EVEN_S).exp());
+            self.at = goes + (told - goes) * share;
+        }
+        (self.told, self.when, self.runs) = (told, when, runs);
+        self.at
+    }
+
+    /// Nothing plays any more.
+    pub fn stop(&mut self) {
+        (self.runs, self.times) = (false, 0);
+    }
+
+    /// The song's second when the player told it last.
+    pub fn at(&self) -> f64 {
+        self.at
     }
 
     /// The song's second at an instant (None while it stands still).
     pub fn song(&self, when: Instant) -> Option<f64> {
         // (the player tells about 30 times a second: a clock not told for a second has stopped)
         let since = if when >= self.when { (when - self.when).as_secs_f64() } else { -(self.when - when).as_secs_f64() };
-        (self.runs && since.abs() < 1.0).then_some(self.at + since)
+        (self.runs && self.times > 0 && since.abs() < 1.0).then_some(self.at + since)
+    }
+
+    /// How long ago the player told it last.
+    pub fn age(&self) -> Duration {
+        self.when.elapsed()
     }
 }
 
@@ -491,9 +534,46 @@ mod tests {
     #[test]
     fn the_songs_clock_goes_on_between_two_messages() {
         let now = Instant::now();
-        let c = Clock { at: 10.0, when: now, runs: true };
-        assert!((c.song(now + Duration::from_millis(40)).unwrap() - 10.04).abs() < 1e-6);
-        assert_eq!(c.song(now + Duration::from_secs(3)), None);
-        assert_eq!(Clock { runs: false, ..c }.song(now), None);
+        let ms = Duration::from_millis;
+        let mut c = Clock::new();
+        // (it is told that the song plays before the speakers take any of it)
+        assert_eq!((c.tell(9.98, now, true), c.song(now)), (9.98, None));
+        assert_eq!((c.tell(9.98, now + ms(20), true), c.song(now + ms(20))), (9.98, None));
+        let now = now + ms(40);
+        assert_eq!(c.tell(10.0, now, true), 10.0);
+        assert!((c.song(now + ms(40)).unwrap() - 10.04).abs() < 1e-6 && (c.song(now - ms(40)).unwrap() - 9.96).abs() < 1e-6);
+        assert_eq!(c.song(now + ms(3000)), None);
+        // a jump is one at once, and so is every way back
+        assert_eq!(c.tell(12.0, now + ms(20), true), 12.0);
+        c.tell(12.02, now + ms(40), true);
+        assert_eq!(c.tell(11.9, now + ms(60), true), 11.9);
+        c.tell(11.92, now + ms(80), true);
+        assert!(c.song(now + ms(80)).is_some());
+        assert_eq!((c.tell(11.94, now + ms(100), false), c.song(now + ms(100))), (11.94, None));
+    }
+
+    /// The largest pieces of the song that speakers take, and how often the player tells of them.
+    #[test]
+    fn the_songs_clock_is_even_when_the_speakers_take_large_pieces() {
+        for (piece, picture) in [(0.01, 0.0167), (0.02, 0.033), (0.1, 0.0167), (0.2, 0.033), (0.3, 0.033), (0.2, 0.07)] {
+            let began = Instant::now();
+            let mut c = Clock::new();
+            let mut last = 0.0;
+            let mut off: Vec<f64> = vec![];
+            for i in 0..(20.0 / picture) as usize {
+                let t = i as f64 * picture;
+                // (four pieces are taken at once in the beginning)
+                let told = if t < 0.1 { 0.0 } else { (((t - 0.1) / piece).floor() + 4.0) * piece };
+                let at = c.tell(told, began + Duration::from_secs_f64(t), true);
+                assert!(at >= last, "{piece}: {last} {at}");
+                last = at;
+                if t > 1.5 {
+                    off.push(at - t);
+                }
+            }
+            let middle = off.iter().sum::<f64>() / off.len() as f64;
+            let most = off.iter().map(|o| (o - middle).abs()).fold(0.0, f64::max);
+            assert!((middle - (3.5 * piece - 0.1)).abs() < 0.02 + picture / 2.0 && most < 0.02, "{piece} {picture}: {middle} {most}");
+        }
     }
 }
