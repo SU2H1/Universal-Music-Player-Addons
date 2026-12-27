@@ -6,7 +6,7 @@
 //! weights and words (prepare.py).
 
 use std::collections::HashMap;
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Mutex;
 
 use matrixmultiply::sgemm;
@@ -14,6 +14,7 @@ use realfft::RealFftPlanner;
 
 use crate::melody::Sounds;
 use crate::words::{Asked, Said};
+use crate::work::Work;
 
 /// The network hears mono sound at this rate.
 pub const RATE: usize = 16_000;
@@ -572,7 +573,7 @@ impl Speech {
     }
 
     /// What the network makes of a stretch of sound: `DEEP` numbers for each moment.
-    fn hear(&self, x: &[f32], stop: &AtomicBool) -> Option<Vec<f32>> {
+    fn hear(&self, x: &[f32], work: &Work) -> Option<Vec<f32>> {
         let mut x = self.first.run(&threes(&spectrum(x), BANDS, 1));
         x.iter_mut().for_each(|v| *v = gelu(*v));
         let mut x = self.second.run(&threes(&x, DEEP, 2));
@@ -584,7 +585,7 @@ impl Speech {
             }
         }
         for l in &self.hears {
-            if stop.load(Ordering::Relaxed) {
+            if work.stopped() {
                 return None;
             }
             let y = l.before.run(&x);
@@ -636,7 +637,7 @@ impl Speech {
     /// When the letters of some lines are sung, for each line in their order: `voice` is the
     /// singer alone at `RATE`, `sounds` what it says about where words begin.  Lines are empty
     /// where nothing is known.
-    pub fn words(&self, voice: &[f32], sounds: &Sounds, lines: &[Asked], stop: &AtomicBool, progress: &(dyn Fn(f32) + Sync)) -> Vec<Said> {
+    pub fn words(&self, voice: &[f32], sounds: &Sounds, lines: &[Asked], work: &Work, progress: &(dyn Fn(f32) + Sync)) -> Vec<Said> {
         let top = voice.iter().fold(1e-6f32, |a, v| a.max(v.abs()));
         let all: String = lines.iter().map(|l| l.text.as_str()).collect();
         let before = [START, language(&all), TRANSCRIBE, NO_TIMES];
@@ -667,7 +668,7 @@ impl Speech {
             let moments = (((to - from) * PER_S) as usize).min(MOMENTS);
             let place = |t: f64| ((t * RATE as f64) as usize).min(voice.len());
             let x: Vec<f32> = voice[place(from)..place(to).max(place(from))].iter().map(|v| v / top).collect();
-            let heard = self.hear(&x, stop)?;
+            let heard = self.hear(&x, work)?;
             let full = |own: &mut dyn Iterator<Item = usize>| -> Vec<usize> { before.iter().copied().chain(own.take(WORDS - before.len() - 1)).chain([END]).collect() };
             let words = full(&mut read[g.clone()].iter().flat_map(|r| r.words.iter().copied()));
             let single = full(&mut letters[g.clone()].iter().flatten().map(|l| l.word));
@@ -731,22 +732,15 @@ impl Speech {
             }
             Some(out.split_off(group.own - g.start))
         };
-        let (next, done) = (AtomicUsize::new(0), AtomicUsize::new(0));
+        let done = AtomicUsize::new(0);
         let found: Mutex<Vec<Said>> = Mutex::new(vec![vec![]; lines.len()]);
-        let cores = std::thread::available_parallelism().map(|n| n.get()).unwrap_or(2);
-        let threads = (cores.saturating_sub(1)).clamp(1, 6).min(groups.len());
-        std::thread::scope(|s| {
-            for _ in 0..threads {
-                s.spawn(|| {
-                    while let Some(g) = groups.get(next.fetch_add(1, Ordering::Relaxed)) {
-                        let Some(said) = hear(g) else { return };
-                        if let Ok(mut f) = found.lock() {
-                            f[g.own..g.lines.end].clone_from_slice(&said);
-                        }
-                        progress((done.fetch_add(1, Ordering::Relaxed) + 1) as f32 / groups.len() as f32);
-                    }
-                });
+        work.share(groups.len(), |i| {
+            let g = &groups[i];
+            let Some(said) = hear(g) else { return };
+            if let Ok(mut f) = found.lock() {
+                f[g.own..g.lines.end].clone_from_slice(&said);
             }
+            progress((done.fetch_add(1, Ordering::Relaxed) + 1) as f32 / groups.len() as f32);
         });
         found.into_inner().unwrap_or_default()
     }
@@ -900,7 +894,7 @@ mod tests {
         for (t, b, v) in [(10, 5, 1.4128), (10, 60, -0.5872), (40, 14, 0.5043), (2000, 3, -0.5872)] {
             near(s[t * BANDS + b], v, 0.001);
         }
-        let heard = speech.hear(&x, &AtomicBool::new(false)).unwrap();
+        let heard = speech.hear(&x, &Work::default()).unwrap();
         for (t, i, v) in [(3, 7, -1.9945), (100, 200, -0.6046), (400, 511, 0.1205), (1400, 0, -0.6192)] {
             near(heard[t * DEEP + i], v, 0.1);
         }
@@ -920,9 +914,11 @@ mod tests {
         let line = |from, to, text: &str| Asked { from, file: from, to, text: text.to_string(), sung: text.chars().zip(0..).collect() };
         let lines = [line(1.0, 3.0, "Hello there"), line(4.0, 6.0, "")];
         let sounds = Sounds { begin: vec![], quiet: vec![], step: 0.01 };
-        assert_eq!(speech.words(&x, &sounds, &lines, &AtomicBool::new(true), &|_| {}), [vec![], vec![]]);
+        let stopped = Work::default();
+        stopped.stop();
+        assert_eq!(speech.words(&x, &sounds, &lines, &stopped, &|_| {}), [vec![], vec![]]);
         // each letter has a moment, one after another, around the line's time
-        let said = speech.words(&x, &sounds, &lines, &AtomicBool::new(false), &|_| {});
+        let said = speech.words(&x, &sounds, &lines, &Work::default(), &|_| {});
         assert_eq!(said[0].iter().map(|s| s.0).collect::<Vec<_>>(), [0, 1, 2, 3, 4, 6, 7, 8, 9, 10]);
         assert!(said[0].windows(2).all(|w| w[0].1 < w[1].1) && said[0][0].1 >= 0.5 && said[0][9].1 <= 3.5, "{said:?}");
         assert!(said[1].is_empty());

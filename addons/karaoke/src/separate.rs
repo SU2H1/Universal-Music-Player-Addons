@@ -2,11 +2,12 @@
 //! spectrum how much of it is the voice (`Mask`), which `sound.rs` uses while the song plays;
 //! the voice by itself (at half the rate) is what `melody.rs` reads the notes from.
 
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Mutex;
 
 use crate::net::{Net, BINS, FRAMES};
 use crate::wave::{hann, Fft, C32, RATE};
+use crate::work::Work;
 
 const N: usize = 4096;
 /// Samples between two frames, at `RATE`.
@@ -120,35 +121,23 @@ fn piece(net: &Net, x: &[f32], first: usize, frames: usize, window: &[f32]) -> P
 }
 
 /// Separates `x` (interleaved stereo at `RATE`), telling `progress` the share done (0 to 1).
-/// None when `stop` was set.
-pub fn separate(net: &Net, x: &[f32], stop: &AtomicBool, progress: &(dyn Fn(f32) + Sync)) -> Option<Parts> {
+/// None when it was stopped.
+pub fn separate(net: &Net, x: &[f32], work: &Work, progress: &(dyn Fn(f32) + Sync)) -> Option<Parts> {
     let samples = x.len() / 2;
     let frames = samples.div_ceil(HOP) + N / HOP;
     let pieces: Vec<usize> = (0..frames).step_by(FRAMES).collect();
-    let (next, done) = (AtomicUsize::new(0), AtomicUsize::new(0));
+    let done = AtomicUsize::new(0);
     let found: Mutex<Vec<Piece>> = Mutex::new(vec![]);
     let window = hann(N);
-    // the song that plays, and the window, need the processor too
-    let cores = std::thread::available_parallelism().map(|n| n.get()).unwrap_or(2);
-    let threads = (cores.saturating_sub(1)).clamp(1, 6).min(pieces.len());
-    std::thread::scope(|s| {
-        for _ in 0..threads {
-            s.spawn(|| loop {
-                let i = next.fetch_add(1, Ordering::Relaxed);
-                let Some(first) = pieces.get(i) else { return };
-                if stop.load(Ordering::Relaxed) {
-                    return;
-                }
-                let p = piece(net, x, *first, frames, &window);
-                if let Ok(mut f) = found.lock() {
-                    f.push(p);
-                }
-                progress((done.fetch_add(1, Ordering::Relaxed) + 1) as f32 / pieces.len() as f32);
-            });
+    work.share(pieces.len(), |i| {
+        let p = piece(net, x, pieces[i], frames, &window);
+        if let Ok(mut f) = found.lock() {
+            f.push(p);
         }
+        progress((done.fetch_add(1, Ordering::Relaxed) + 1) as f32 / pieces.len() as f32);
     });
     let mut found = found.into_inner().ok()?;
-    if stop.load(Ordering::Relaxed) || found.len() != pieces.len() {
+    if work.stopped() || found.len() != pieces.len() {
         return None;
     }
     found.sort_by_key(|p| p.first);

@@ -4,13 +4,13 @@
 //! against the whole song, and from what the network of `ear.rs` hears in both.
 
 use std::ops::Range;
-use std::sync::atomic::AtomicBool;
 
 use crate::ear::{self, Ear};
 use crate::melody::Note;
 use crate::pitch::{seconds, Line, STEP};
 use crate::separate::VOICE_RATE;
 use crate::wave;
+use crate::work::Work;
 
 /// Frames that are looked at together (half a second).
 const AROUND: usize = 21;
@@ -129,9 +129,8 @@ const OTHERWISE: f32 = 6.4;
 /// The clues for each frame of `line`, the line of `voice` (at `VOICE_RATE`); `song` and
 /// `little` are `small()`'s and `small_voice()`'s.  None where no pitch is heard; empty when
 /// stopped, or without anything to hear.
-fn clues(ear: &Ear, line: &Line, voice: &[f32], little: &[f32], song: &[f32], stop: &AtomicBool) -> Vec<Option<Clues>> {
+fn clues(ear: &Ear, line: &Line, voice: &[f32], little: &[f32], song: &[f32], work: &Work) -> Vec<Option<Clues>> {
     let n = line.pitch.len();
-    let threads = std::thread::available_parallelism().map(|n| n.get()).unwrap_or(2).saturating_sub(1).clamp(1, 6);
     let mine = energy(voice, VOICE_RATE, STEP as f64, n);
     let all = energy(song, ear::RATE, STEP as f64 * ear::RATE as f64 / VOICE_RATE as f64, n);
     let voiced: Vec<f64> = mine.iter().zip(&line.pitch).map(|(e, p)| if p.is_some() { *e } else { 0.0 }).collect();
@@ -141,8 +140,8 @@ fn clues(ear: &Ear, line: &Line, voice: &[f32], little: &[f32], song: &[f32], st
     }
     let place = usual.len() * 9 / 10;
     let usual = db(*usual.select_nth_unstable_by(place, f64::total_cmp).1);
-    let in_voice = ear.listen(little, threads, stop);
-    let in_song = ear.listen(song, threads, stop);
+    let in_voice = ear.listen(little, work);
+    let in_song = ear.listen(song, work);
     if in_voice.is_empty() || in_song.is_empty() {
         return vec![];
     }
@@ -161,8 +160,8 @@ fn clues(ear: &Ear, line: &Line, voice: &[f32], little: &[f32], song: &[f32], st
 
 /// The odds (as logarithms: above 0 for sung) of each frame of `line`.  0 where no pitch is
 /// heard, and everywhere without the network or when stopped.
-pub fn odds(ear: Option<&Ear>, line: &Line, voice: &[f32], little: &[f32], song: &[f32], stop: &AtomicBool) -> Vec<f32> {
-    let clues = ear.map(|e| clues(e, line, voice, little, song, stop)).filter(|c| !c.is_empty());
+pub fn odds(ear: Option<&Ear>, line: &Line, voice: &[f32], little: &[f32], song: &[f32], work: &Work) -> Vec<f32> {
+    let clues = ear.map(|e| clues(e, line, voice, little, song, work)).filter(|c| !c.is_empty());
     let Some(clues) = clues else { return vec![0.0; line.pitch.len()] };
     clues.iter().map(|c| c.map_or(0.0, weigh)).collect()
 }

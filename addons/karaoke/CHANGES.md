@@ -1,5 +1,23 @@
 # Karaoke
 
+## 1.9.0
+
+**Your phone is the remote.** Every phone or computer that is paired with the player can work Karaoke on your computer, also several at the same time. On the phone, open Universal Music Player: **Karaoke** is on its Library page while the computer's library is in use, and in the **⋯** menu beside the computer on its **Network** page. A phone without the app opens the address that the player shows under **Settings → Network** in its browser.
+
+- **Now singing** has the key, **Skip instrumental**, the original singer and how loud it is, your own voice, play and pause, the place in the song, **Sing again** and **Finish and score**, and then your score.
+- **Songs** has your library with a search field. **+** reserves a song; a tap on the song offers **Sing now**, **Sing next** and **Reserve**.
+- **Reservations** shows the songs that wait.
+
+You still sing into the computer's microphone.
+
+**Reserve the next songs**, as on a karaoke machine in Japan. **+** beside a song on the phone, or **Reserve** in the list on the computer, reserves it, also while somebody sings. **Reservations** shows the songs in their order and who reserved them. There you can move a song up or take it out, or take out all of them.
+
+**No waiting between songs.** The next reserved song is prepared while the one before it is sung. It begins by itself 15 seconds after the score, or at once with **Next song**. It waits while you look for a song or at your scores.
+
+**Fixed:** turning the add-on off within a moment of opening its screen could close the player.
+
+The remote needs Universal Music Player 2.60.0 or later on the computer, and the Android app 1.16.0 or later on the phone. The rest works from 2.50.0 on.
+
 ## 1.8.0
 
 **A song's own music video plays while you sing.** Give the song a video in the player (a right-click on **Watch Music Video** on Now Playing, then **Music Video File…** or **Music Video Address…**), and Karaoke shows it without its sound. It goes along with the song, also after a jump or a pause, and begins again when it is shorter than the song.
